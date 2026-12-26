@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Porta } from "./controller.js";
 import { FakeControlPlane } from "./fake.js";
 import { expectedDigest, freshSalt } from "./hmac.js";
-import { renderReceipt } from "./receipt.js";
+import { renderVerdict } from "./verdict.js";
 import { defaultIdentityPaths, type Policy } from "./types.js";
 
 /**
@@ -49,10 +49,10 @@ async function demo(): Promise<void> {
   await porta.forkQuarantined("pnt_parent1", "demo-fork");
 
   const refused = await porta.gate();
-  console.log(renderReceipt(refused));
+  console.log(renderVerdict(refused));
 
   const released = await porta.gate({ fix: true, release: true });
-  console.log(renderReceipt(released));
+  console.log(renderVerdict(released));
   console.log(JSON.stringify(released, null, 2));
 }
 

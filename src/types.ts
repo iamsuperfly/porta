@@ -24,10 +24,10 @@ export interface SecretExpectation {
   kind: "env" | "file";
   /** Guest path for kind file. */
   path?: string;
-  /** Human version label recorded in receipts, for example v3. Never the value. */
+  /** Human version label recorded in verdicts, for example v3. Never the value. */
   version: string;
   /**
-   * Private controller material, never in receipts, logs, or the repo.
+   * Private controller material, never in verdicts, logs, or the repo.
    * policySalt and expectedDigest together allow offline guessing of weak
    * secrets, so the policy file that holds them stays out of git.
    * expectedDigest is HMAC(policySalt, secretValue) as hex, computed by the
@@ -102,7 +102,7 @@ export interface CheckResult {
   version?: string;
 }
 
-export interface Receipt {
+export interface Verdict {
   tool: "porta";
   rule: "No fork goes live with its parent identity, stale secrets, or open egress.";
   machineId: string;

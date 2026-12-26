@@ -9,7 +9,7 @@ import type {
   Fingerprint,
   MachineView,
   Policy,
-  Receipt,
+  Verdict,
   SecretExpectation,
 } from "./types.js";
 
@@ -48,7 +48,7 @@ export class Porta {
   private fixTimestampMs = 0;
   private fixGuestTicks: number | null = null;
   private fixApplied = false;
-  private releaseInfo: Receipt["release"] = {
+  private releaseInfo: Verdict["release"] = {
     attempted: false,
     egressApplied: false,
     routed: false,
@@ -583,7 +583,7 @@ export class Porta {
    * egress straight back to none and records RELEASE_FAILED_ROLLED_BACK,
    * or RELEASE_FAILED_ROLLBACK_FAILED if the rollback itself fails.
    */
-  async release(): Promise<Receipt> {
+  async release(): Promise<Verdict> {
     const machineId = this.requireMachineId();
     if (this.checks.length === 0 || this.checks.some((c) => c.status === "fail")) {
       throw new Error("porta gate: release refused, checks are missing or failing");
@@ -626,11 +626,11 @@ export class Porta {
         }
       }
     }
-    return this.receipt();
+    return this.verdict();
   }
 
   /** Full gate: check, fix and recheck when refused and fix is allowed, then release when clean. */
-  async gate(options: { fix?: boolean; release?: boolean } = {}): Promise<Receipt> {
+  async gate(options: { fix?: boolean; release?: boolean } = {}): Promise<Verdict> {
     await this.check();
     if (this.machine.state === "REFUSED" && options.fix) {
       await this.fix();
@@ -638,10 +638,10 @@ export class Porta {
     if (this.machine.state !== "REFUSED" && options.release) {
       return this.release();
     }
-    return this.receipt();
+    return this.verdict();
   }
 
-  receipt(): Receipt {
+  verdict(): Verdict {
     return {
       tool: "porta",
       rule: "No fork goes live with its parent identity, stale secrets, or open egress.",

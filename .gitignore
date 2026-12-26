@@ -1,5 +1,5 @@
 node_modules/
 dist/
-*.receipt.json
+*.verdict.json
 porta-ledger.json
 policy.private.json

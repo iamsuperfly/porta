@@ -9,7 +9,7 @@ import { FakeControlPlane } from "../src/fake.js";
 import { PointSecretGuard } from "../src/guard.js";
 import { expectedDigest, freshNonce, freshSalt, proofFor, verifyProof } from "../src/hmac.js";
 import { Ledger } from "../src/ledger.js";
-import { renderReceipt } from "../src/receipt.js";
+import { renderVerdict } from "../src/verdict.js";
 import { Gate } from "../src/state.js";
 import { defaultIdentityPaths, type Policy } from "../src/types.js";
 
@@ -103,11 +103,11 @@ test("attack: deleted secret store refuses before promotion, guard names it", as
   fake.deleteStore("sto_main");
   const porta = new Porta({ adapter: fake, policy, guard });
   await porta.forkQuarantined("pnt_parent1", "fork-b");
-  const receipt = await porta.gate({ fix: true, release: true });
-  assert.equal(receipt.state, "REFUSED");
-  assert.ok(receipt.refusalReasons.includes("SECRET_STORE_MISSING"));
-  assert.ok(receipt.refusalReasons.includes("POINT_SECRET_BROKEN"));
-  assert.equal((await fake.listRoutes(receipt.machineId)).length, 0);
+  const verdict = await porta.gate({ fix: true, release: true });
+  assert.equal(verdict.state, "REFUSED");
+  assert.ok(verdict.refusalReasons.includes("SECRET_STORE_MISSING"));
+  assert.ok(verdict.refusalReasons.includes("POINT_SECRET_BROKEN"));
+  assert.equal((await fake.listRoutes(verdict.machineId)).length, 0);
 });
 
 test("attack: stale env secret fails digest, presence alone never passes", async () => {
@@ -115,9 +115,9 @@ test("attack: stale env secret fails digest, presence alone never passes", async
   fake.guest("mch_parent1").processEnv.API_KEY = "stale-value";
   const porta = new Porta({ adapter: fake, policy });
   await porta.forkQuarantined("pnt_parent1", "fork-c");
-  const receipt = await porta.gate();
-  assert.ok(receipt.refusalReasons.includes("ENV_SECRET_DIGEST_MISMATCH"));
-  const check = receipt.checks.find((c) => c.id === "secret-digest:API_KEY")!;
+  const verdict = await porta.gate();
+  assert.ok(verdict.refusalReasons.includes("ENV_SECRET_DIGEST_MISMATCH"));
+  const check = verdict.checks.find((c) => c.id === "secret-digest:API_KEY")!;
   assert.equal(check.digestMatch, false);
   assert.equal(check.version, "v2");
 });
@@ -127,8 +127,8 @@ test("attack: stale secret file fails digest", async () => {
   fake.guest("mch_parent1").secretFiles["/run/secrets/token"] = "old-file-value";
   const porta = new Porta({ adapter: fake, policy });
   await porta.forkQuarantined("pnt_parent1", "fork-d");
-  const receipt = await porta.gate();
-  assert.ok(receipt.refusalReasons.includes("SECRET_FILE_DIGEST_MISMATCH"));
+  const verdict = await porta.gate();
+  assert.ok(verdict.refusalReasons.includes("SECRET_FILE_DIGEST_MISMATCH"));
 });
 
 test("attack: revoked file readable refuses, stuck removal stays refused", async () => {
@@ -138,9 +138,9 @@ test("attack: revoked file readable refuses, stuck removal stays refused", async
   const porta = new Porta({ adapter: fake, policy });
   const machine = await porta.forkQuarantined("pnt_parent1", "fork-e");
   fake.stickRevoked(machine.id);
-  const receipt = await porta.gate({ fix: true, release: true });
-  assert.equal(receipt.state, "REFUSED");
-  assert.ok(receipt.refusalReasons.includes("REVOKED_FILE_PRESENT"));
+  const verdict = await porta.gate({ fix: true, release: true });
+  assert.equal(verdict.state, "REFUSED");
+  assert.ok(verdict.refusalReasons.includes("REVOKED_FILE_PRESENT"));
   assert.equal((await fake.listRoutes(machine.id)).length, 0);
 });
 
@@ -165,9 +165,9 @@ test("attack: dead checker fails closed, no attestation no route", async () => {
   const porta = new Porta({ adapter: fake, policy });
   const machine = await porta.forkQuarantined("pnt_parent1", "fork-f");
   fake.killChecker(machine.id);
-  const receipt = await porta.gate({ fix: true, release: true });
-  assert.equal(receipt.state, "REFUSED");
-  assert.ok(receipt.refusalReasons.includes("CHECKER_NO_ATTESTATION"));
+  const verdict = await porta.gate({ fix: true, release: true });
+  assert.equal(verdict.state, "REFUSED");
+  assert.ok(verdict.refusalReasons.includes("CHECKER_NO_ATTESTATION"));
   const view = await fake.getMachine(machine.id);
   assert.equal(view.nets[0]!.egress, "none");
   assert.equal((await fake.listRoutes(machine.id)).length, 0);
@@ -178,10 +178,10 @@ test("attack: release route failure rolls egress back to none", async () => {
   const porta = new Porta({ adapter: fake, policy });
   const machine = await porta.forkQuarantined("pnt_parent1", "fork-g");
   fake.failRoutes(machine.id);
-  const receipt = await porta.gate({ fix: true, release: true });
-  assert.equal(receipt.state, "RELEASE_FAILED_ROLLED_BACK");
-  assert.equal(receipt.release.egressApplied, true);
-  assert.equal(receipt.release.rolledBack, true);
+  const verdict = await porta.gate({ fix: true, release: true });
+  assert.equal(verdict.state, "RELEASE_FAILED_ROLLED_BACK");
+  assert.equal(verdict.release.egressApplied, true);
+  assert.equal(verdict.release.rolledBack, true);
   const view = await fake.getMachine(machine.id);
   assert.equal(view.nets[0]!.egress, "none");
 });
@@ -215,8 +215,8 @@ test("sibling collision refuses against the ledger, ledger persists to disk", as
   guest2.machineId = guest1.machineId;
   guest2.sshHostKeyFingerprints = [...guest1.sshHostKeyFingerprints];
   guest2.appId = guest1.appId;
-  const receipt = await second.gate();
-  assert.ok(receipt.refusalReasons.includes("SIBLING_IDENTITY_COLLISION"));
+  const verdict = await second.gate();
+  assert.ok(verdict.refusalReasons.includes("SIBLING_IDENTITY_COLLISION"));
   const saved = JSON.parse(readFileSync(path, "utf8")) as { entries: unknown[] };
   assert.ok(saved.entries.length >= 2);
 });
@@ -231,17 +231,17 @@ test("guard flags secret rotated after point capture as stale", async () => {
   fake.rotateSecret("sto_main", "API_KEY", "rotated-value");
   const porta = new Porta({ adapter: fake, policy, guard });
   await porta.forkQuarantined("pnt_parent1", "fork-i");
-  const receipt = await porta.gate();
-  assert.ok(receipt.refusalReasons.includes("POINT_SECRET_STALE"));
+  const verdict = await porta.gate();
+  assert.ok(verdict.refusalReasons.includes("POINT_SECRET_STALE"));
 });
 
-test("receipt carries no secret material, no salt, no expected digest", async () => {
+test("verdict carries no secret material, no salt, no expected digest", async () => {
   const { fake, policy, salt } = setup();
   fake.guest("mch_parent1").processEnv.API_KEY = "stale-value";
   const porta = new Porta({ adapter: fake, policy });
   await porta.forkQuarantined("pnt_parent1", "fork-j");
-  const receipt = await porta.gate({ fix: true, release: true });
-  const text = JSON.stringify(receipt) + renderReceipt(receipt);
+  const verdict = await porta.gate({ fix: true, release: true });
+  const text = JSON.stringify(verdict) + renderVerdict(verdict);
   assert.ok(!text.includes("fresh-value"));
   assert.ok(!text.includes("stale-value"));
   assert.ok(!text.includes(salt));
@@ -255,8 +255,8 @@ test("public route already attached refuses", async () => {
   const porta = new Porta({ adapter: fake, policy });
   const machine = await porta.forkQuarantined("pnt_parent1", "fork-k");
   await fake.route({ type: "port", id: "prt_early", net: "main", port: 8080 }, machine.id);
-  const receipt = await porta.gate();
-  assert.ok(receipt.refusalReasons.includes("PUBLIC_ROUTE_ATTACHED"));
+  const verdict = await porta.gate();
+  assert.ok(verdict.refusalReasons.includes("PUBLIC_ROUTE_ATTACHED"));
 });
 
 test("regression: missing ssh host keys fail closed", async () => {
@@ -264,9 +264,9 @@ test("regression: missing ssh host keys fail closed", async () => {
   fake.guest("mch_parent1").sshHostKeyFingerprints = [];
   const porta = new Porta({ adapter: fake, policy });
   await porta.forkQuarantined("pnt_parent1", "fork-no-ssh");
-  const receipt = await porta.gate();
-  assert.equal(receipt.state, "REFUSED");
-  assert.ok(receipt.refusalReasons.includes("SSH_HOST_KEYS_MISSING"));
+  const verdict = await porta.gate();
+  assert.equal(verdict.state, "REFUSED");
+  assert.ok(verdict.refusalReasons.includes("SSH_HOST_KEYS_MISSING"));
 });
 
 test("regression: missing app id fails closed when parent has one", async () => {
@@ -274,9 +274,9 @@ test("regression: missing app id fails closed when parent has one", async () => 
   fake.guest("mch_parent1").appId = null;
   const porta = new Porta({ adapter: fake, policy });
   await porta.forkQuarantined("pnt_parent1", "fork-no-appid");
-  const receipt = await porta.gate();
-  assert.equal(receipt.state, "REFUSED");
-  assert.ok(receipt.refusalReasons.includes("APP_ID_MISSING"));
+  const verdict = await porta.gate();
+  assert.equal(verdict.state, "REFUSED");
+  assert.ok(verdict.refusalReasons.includes("APP_ID_MISSING"));
 });
 
 test("regression: without app restart, pending env secrets never pass and restart check fails", async () => {
@@ -285,10 +285,10 @@ test("regression: without app restart, pending env secrets never pass and restar
   policy.app.restartCommand = undefined;
   const porta = new Porta({ adapter: fake, policy });
   await porta.forkQuarantined("pnt_parent1", "fork-no-restart");
-  const receipt = await porta.gate({ fix: true, release: true });
-  assert.equal(receipt.state, "REFUSED");
-  assert.ok(receipt.refusalReasons.includes("PROCESS_NOT_RESTARTED"));
-  assert.ok(receipt.refusalReasons.includes("ENV_SECRET_DIGEST_MISMATCH"));
+  const verdict = await porta.gate({ fix: true, release: true });
+  assert.equal(verdict.state, "REFUSED");
+  assert.ok(verdict.refusalReasons.includes("PROCESS_NOT_RESTARTED"));
+  assert.ok(verdict.refusalReasons.includes("ENV_SECRET_DIGEST_MISMATCH"));
 });
 
 test("regression: monotonic guest ticks prove restart even when guest wall clock lags host", async () => {
@@ -302,8 +302,8 @@ test("regression: monotonic guest ticks prove restart even when guest wall clock
   };
   const porta = new Porta({ adapter: fake, policy });
   await porta.forkQuarantined("pnt_parent1", "fork-clock-skew");
-  const receipt = await porta.gate({ fix: true, release: true });
-  assert.equal(receipt.state, "RELEASED");
+  const verdict = await porta.gate({ fix: true, release: true });
+  assert.equal(verdict.state, "RELEASED");
 });
 
 test("regression: rollback failure reports RELEASE_FAILED_ROLLBACK_FAILED honestly", async () => {
@@ -312,12 +312,12 @@ test("regression: rollback failure reports RELEASE_FAILED_ROLLBACK_FAILED honest
   const machine = await porta.forkQuarantined("pnt_parent1", "fork-rb-fail");
   fake.failRoutes(machine.id);
   fake.failRollback(machine.id);
-  const receipt = await porta.gate({ fix: true, release: true });
-  assert.equal(receipt.state, "RELEASE_FAILED_ROLLBACK_FAILED");
-  assert.equal(receipt.release.egressApplied, true);
-  assert.equal(receipt.release.rolledBack, false);
-  assert.ok(receipt.release.rollbackError);
-  assert.ok(renderReceipt(receipt).includes("Manual check required"));
+  const verdict = await porta.gate({ fix: true, release: true });
+  assert.equal(verdict.state, "RELEASE_FAILED_ROLLBACK_FAILED");
+  assert.equal(verdict.release.egressApplied, true);
+  assert.equal(verdict.release.rolledBack, false);
+  assert.ok(verdict.release.rollbackError);
+  assert.ok(renderVerdict(verdict).includes("Manual check required"));
 });
 
 test("regression: empty nets fail closed with NO_NETWORK_ATTACHED", async () => {
@@ -325,9 +325,9 @@ test("regression: empty nets fail closed with NO_NETWORK_ATTACHED", async () => 
   const porta = new Porta({ adapter: fake, policy });
   const machine = await porta.forkQuarantined("pnt_parent1", "fork-no-nets");
   fake.dropNets(machine.id);
-  const receipt = await porta.gate();
-  assert.equal(receipt.state, "REFUSED");
-  assert.ok(receipt.refusalReasons.includes("NO_NETWORK_ATTACHED"));
+  const verdict = await porta.gate();
+  assert.equal(verdict.state, "REFUSED");
+  assert.ok(verdict.refusalReasons.includes("NO_NETWORK_ATTACHED"));
 });
 
 test("regression: adopted raw fork on eth0 locks down and releases on eth0", async () => {
@@ -377,10 +377,10 @@ test("regression: dead guest during execFix transitions cleanly to REFUSED inste
   await porta.gate();
   fake.killChecker(machine.id);
   await porta.fix();
-  const receipt = porta.receipt();
-  assert.equal(receipt.state, "REFUSED");
-  assert.ok(receipt.refusalReasons.includes("CHECKER_NO_ATTESTATION"));
-  assert.ok(receipt.fixes.some((f) => f.includes("guest fixer failed")));
+  const verdict = porta.verdict();
+  assert.equal(verdict.state, "REFUSED");
+  assert.ok(verdict.refusalReasons.includes("CHECKER_NO_ATTESTATION"));
+  assert.ok(verdict.fixes.some((f) => f.includes("guest fixer failed")));
 });
 
 test("regression: refused fork with copied ssh host key does not pollute sibling ledger", async () => {
@@ -389,9 +389,9 @@ test("regression: refused fork with copied ssh host key does not pollute sibling
   const porta = new Porta({ adapter: fake, policy, ledger });
   const machine = await porta.forkQuarantined("pnt_parent1", "fork-bad-ssh");
   fake.guest(machine.id).machineId = "fresh-machine-id-only";
-  const receipt = await porta.gate();
-  assert.equal(receipt.state, "REFUSED");
-  assert.ok(receipt.refusalReasons.includes("SSH_HOST_KEY_COLLISION"));
+  const verdict = await porta.gate();
+  assert.equal(verdict.state, "REFUSED");
+  assert.ok(verdict.refusalReasons.includes("SSH_HOST_KEY_COLLISION"));
   assert.equal(ledger.entries.filter((e) => e.role === "fork").length, 0);
 });
 
@@ -422,9 +422,9 @@ test("regression: env and file secrets sharing the same name do not overwrite pr
   ];
   const porta = new Porta({ adapter: fake, policy });
   await porta.forkQuarantined("pnt_parent1", "fork-dup-name");
-  const receipt = await porta.gate();
-  const envCheck = receipt.checks.find((c) => c.id === "secret-digest:env:SHARED")!;
-  const fileCheck = receipt.checks.find((c) => c.id === "secret-digest:file:SHARED")!;
+  const verdict = await porta.gate();
+  const envCheck = verdict.checks.find((c) => c.id === "secret-digest:env:SHARED")!;
+  const fileCheck = verdict.checks.find((c) => c.id === "secret-digest:file:SHARED")!;
   assert.equal(envCheck.status, "pass");
   assert.equal(fileCheck.status, "fail");
 });

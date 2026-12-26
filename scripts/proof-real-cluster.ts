@@ -36,7 +36,7 @@
 import { connect } from "virtax";
 import { Porta } from "../src/controller.js";
 import { SdkAdapter } from "../src/sdk-adapter.js";
-import { renderReceipt } from "../src/receipt.js";
+import { renderVerdict } from "../src/verdict.js";
 import { defaultIdentityPaths, type Policy } from "../src/types.js";
 import { readFileSync } from "node:fs";
 
@@ -58,9 +58,9 @@ const client = await connect();
 try {
   const porta = new Porta({ adapter: new SdkAdapter(client), policy });
   await porta.forkQuarantined(pointId, "porta-proof-fork");
-  const receipt = await porta.gate({ fix: true, release: true });
-  console.log(renderReceipt(receipt));
-  console.log(JSON.stringify(receipt, null, 2));
+  const verdict = await porta.gate({ fix: true, release: true });
+  console.log(renderVerdict(verdict));
+  console.log(JSON.stringify(verdict, null, 2));
 } finally {
   await client.close();
 }

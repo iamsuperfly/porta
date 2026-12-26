@@ -7,5 +7,5 @@ export * from "./adapter.js";
 export * from "./fake.js";
 export * from "./guard.js";
 export * from "./controller.js";
-export * from "./receipt.js";
+export * from "./verdict.js";
 export * from "./sdk-adapter.js";

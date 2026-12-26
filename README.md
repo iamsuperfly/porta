@@ -16,11 +16,11 @@ live process, and only then opens egress and routes traffic.
 - [Quick start](#quick-start)
 - [How the gate works](#how-the-gate-works)
 - [Attack cases](#attack-cases)
-- [Receipt](#receipt)
+- [Verdict](#verdict)
 - [Policy](#policy)
 - [Virtax SDK surface](#virtax-sdk-surface)
 - [Real cluster proof](#real-cluster-proof)
-- [Honest limits](#honest-limits)
+- [Limits](#limits)
 - [License](#license)
 
 ## Overview
@@ -59,7 +59,7 @@ npm run demo
 - `npm test` runs the attack-case suite on the fake control plane.
 - `npm run demo` forks a quarantined machine, refuses it with named
   reasons, fixes it, rechecks the live process, releases it, and prints the
-  receipt table plus receipt JSON.
+  verdict table plus verdict JSON.
 
 ## How the gate works
 
@@ -76,7 +76,7 @@ States: `QUARANTINED`, `CHECKING`, `REFUSED`, `FIXING`, `RECHECKING`,
    - Inside checker verifies machine-id, SSH host key fingerprints, app id,
      generation id, live app process start time and environment, secret
      digests, revoked file absence, and open descriptors to revoked paths.
-3. Refusal. Any failure keeps egress none and no route. The receipt names
+3. Refusal. Any failure keeps egress none and no route. The verdict names
    each failed check. No secret values anywhere.
 4. Fix. Lock egress down, renew identity, apply fresh secret references,
    remove revoked files, restart the app process so parent identity and old
@@ -90,7 +90,7 @@ States: `QUARANTINED`, `CHECKING`, `REFUSED`, `FIXING`, `RECHECKING`,
 Secret proof is a two-step HMAC. The operator gives the controller a policy
 salt and an expected digest, never the raw secret. The checker receives the
 salt and a fresh run nonce over stdin, never the expected digest, and returns
-a proof. The controller verifies in constant time. Receipts record only
+a proof. The controller verifies in constant time. Verdicts record only
 `digestMatch` and the version label. A replayed guest output fails on a new
 nonce, and a dead or stalled checker fails closed: no attestation, no route.
 
@@ -115,12 +115,12 @@ Each case runs on the fake control plane in `npm test`:
 - Sibling identity collision against the persisted ledger.
 - Secret rotated after point capture, flagged stale by the guard.
 - Public route already attached before release.
-- Receipt hygiene: no secret values, no salt, no expected digest, no raw
+- Verdict hygiene: no secret values, no salt, no expected digest, no raw
   SHA-256 of a secret.
 
-## Receipt
+## Verdict
 
-Every run ends in a receipt a judge can recheck: JSON plus a human-readable
+Every run ends in a verdict a judge can recheck: JSON plus a human-readable
 check table with named refusal reasons, fix actions, and the release outcome.
 Secret checks show `digestMatch` and version label only.
 
@@ -131,7 +131,7 @@ version labels, revoked paths, app process facts, identity paths, and the
 release egress plus route. Secret expectations carry private controller
 material, the policy salt and expected digest. Together they allow offline
 guessing of weak secrets, so the policy file stays out of git, out of
-receipts, and out of logs. See `src/types.ts` for the exact shape.
+verdicts, and out of logs. See `src/types.ts` for the exact shape.
 
 ## Virtax SDK surface
 
@@ -175,7 +175,7 @@ running fork, point memory resume behaviour, generation id source, checker
 deployment, and the nested install path on boxd machines. Nothing in this
 repo claims real-cluster results yet.
 
-## Honest limits
+## Limits
 
 - Identity reset scripts exist outside virtax. Regeneration alone is not the
   wedge. The wedge is the refusal gate tied to virtax points, secret

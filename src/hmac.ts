@@ -14,7 +14,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
  * proof == HMAC(runNonce, expectedDigest) in constant time.
  *
  * A replayed guest output fails on a new runNonce. The guest cannot fake a
- * match because it never sees expectedDigest. Neither controller nor receipt
+ * match because it never sees expectedDigest. Neither controller nor verdict
  * ever holds the raw secret or a raw SHA-256 of it.
  */
 

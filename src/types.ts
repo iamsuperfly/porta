@@ -72,6 +72,8 @@ export interface Policy {
   };
   release: {
     egress: EgressPolicy;
+    /** Target net name when releasing egress (optional override for adopted/multi-net forks). */
+    netName?: string;
     route?: RouteTarget;
   };
 }
@@ -117,6 +119,7 @@ export interface Receipt {
     egressApplied: boolean;
     routed: boolean;
     rolledBack: boolean;
+    rollbackError?: string;
   };
 }
 

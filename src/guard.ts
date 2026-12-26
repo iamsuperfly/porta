@@ -30,7 +30,11 @@ export class PointSecretGuard {
     return this.deps.get(pointId) ?? [];
   }
 
-  async check(adapter: VirtaxAdapter, pointId: string): Promise<CheckResult[]> {
+  async check(
+    adapter: VirtaxAdapter,
+    pointId: string,
+    remediated?: ReadonlySet<string>,
+  ): Promise<CheckResult[]> {
     const results: CheckResult[] = [];
     for (const dep of this.dependencies(pointId)) {
       const meta = await adapter.secretMeta(dep.storeId, dep.name);
@@ -57,14 +61,24 @@ export class PointSecretGuard {
         meta.lastSet &&
         meta.lastSet !== dep.lastSetAtCapture
       ) {
-        results.push({
-          id: `guard:${dep.name}`,
-          scope: "guard",
-          status: "fail",
-          reason: "POINT_SECRET_STALE",
-          detail: `secret ${dep.name} was set again after point ${pointId} was captured, fork would carry the older value`,
-          version: dep.version,
-        });
+        if (remediated?.has(`${dep.storeId}:${dep.name}`)) {
+          results.push({
+            id: `guard:${dep.name}`,
+            scope: "guard",
+            status: "pass",
+            detail: `secret ${dep.name} rotated after point ${pointId} was captured, remediated and verified in the live guest`,
+            version: dep.version,
+          });
+        } else {
+          results.push({
+            id: `guard:${dep.name}`,
+            scope: "guard",
+            status: "fail",
+            reason: "POINT_SECRET_STALE",
+            detail: `secret ${dep.name} was set again after point ${pointId} was captured, fork would carry the older value`,
+            version: dep.version,
+          });
+        }
       } else {
         results.push({
           id: `guard:${dep.name}`,

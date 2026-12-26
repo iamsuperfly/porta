@@ -1,5 +1,5 @@
 import type { VirtaxAdapter } from "./adapter.js";
-import type { CheckerInput, CheckerOutput } from "./checker.js";
+import { secretTargetKey, type CheckerInput, type CheckerOutput } from "./checker.js";
 import { PointSecretGuard } from "./guard.js";
 import { freshNonce, verifyProof } from "./hmac.js";
 import { Ledger } from "./ledger.js";
@@ -10,6 +10,7 @@ import type {
   MachineView,
   Policy,
   Receipt,
+  SecretExpectation,
 } from "./types.js";
 
 export interface PortaOptions {
@@ -42,8 +43,17 @@ export class Porta {
   private startedAt = new Date().toISOString();
   private checks: CheckResult[] = [];
   private fixes: string[] = [];
+  private lastMachineNets: string[] = [];
+  private preFixProcess: { pid: number; startTicks: number } | null = null;
   private fixTimestampMs = 0;
-  private releaseInfo = { attempted: false, egressApplied: false, routed: false, rolledBack: false };
+  private fixGuestTicks: number | null = null;
+  private fixApplied = false;
+  private releaseInfo: Receipt["release"] = {
+    attempted: false,
+    egressApplied: false,
+    routed: false,
+    rolledBack: false,
+  };
 
   constructor(options: PortaOptions) {
     this.adapter = options.adapter;
@@ -56,6 +66,13 @@ export class Porta {
 
   get state(): string {
     return this.machine.state;
+  }
+
+  private requireMachineId(): string {
+    if (!this.machineId) {
+      throw new Error("porta gate: no machine attached; call forkQuarantined() or adopt() first");
+    }
+    return this.machineId;
   }
 
   /** Create a fork quarantined: own network, egress none from boot, no route. */
@@ -84,6 +101,7 @@ export class Porta {
   }
 
   async check(): Promise<CheckResult[]> {
+    this.requireMachineId();
     this.machine.move(this.machine.state === "FIXING" ? "RECHECKING" : "CHECKING");
     this.checks = await this.runChecks();
     const failed = this.checks.filter((c) => c.status === "fail");
@@ -95,71 +113,88 @@ export class Porta {
 
   private async runChecks(): Promise<CheckResult[]> {
     const results: CheckResult[] = [];
-    const machine = await this.adapter.getMachine(this.machineId);
+    const machineId = this.requireMachineId();
 
-    // Controller scope: egress policy. Adopted forks may arrive open, that
-    // is a refusal until fix locks egress down, never a silent pass.
-    for (const net of machine.nets) {
-      const none = net.egress === "none";
-      results.push({
-        id: `egress:${net.name}`,
-        scope: "controller",
-        status: none ? "pass" : "fail",
-        reason: none ? undefined : "EGRESS_NOT_NONE",
-        detail: none
-          ? `net ${net.name} egress is none`
-          : `net ${net.name} egress is ${Array.isArray(net.egress) ? "rules" : net.egress}, fork can reach out before release`,
-      });
-    }
+    try {
+      const machine = await this.adapter.getMachine(machineId);
+      this.lastMachineNets = machine.nets.map((n) => n.name);
 
-    // Controller scope: zero public routes before release.
-    const routes = await this.adapter.listRoutes(this.machineId);
-    results.push({
-      id: "routes",
-      scope: "controller",
-      status: routes.length === 0 ? "pass" : "fail",
-      reason: routes.length === 0 ? undefined : "PUBLIC_ROUTE_ATTACHED",
-      detail:
-        routes.length === 0
-          ? "no public port or host routed to this fork"
-          : `${routes.length} public route(s) already point at this fork`,
-    });
-
-    // Controller scope: secret and store existence plus last-set metadata.
-    for (const secret of this.policy.secrets) {
-      const meta = await this.adapter.secretMeta(secret.storeId, secret.name);
-      if (!meta.storeExists) {
+      // Controller scope: egress policy. Empty nets fail closed.
+      if (machine.nets.length === 0) {
         results.push({
-          id: `secret-meta:${secret.name}`,
+          id: "egress:none",
           scope: "controller",
           status: "fail",
-          reason: "SECRET_STORE_MISSING",
-          detail: `store for secret ${secret.name} ${secret.version} is gone, fork would start with it unset`,
-          version: secret.version,
-        });
-      } else if (!meta.exists) {
-        results.push({
-          id: `secret-meta:${secret.name}`,
-          scope: "controller",
-          status: "fail",
-          reason: "SECRET_MISSING",
-          detail: `secret ${secret.name} ${secret.version} is gone from its store`,
-          version: secret.version,
+          reason: "NO_NETWORK_ATTACHED",
+          detail: "machine has no network interfaces attached",
         });
       } else {
-        results.push({
-          id: `secret-meta:${secret.name}`,
-          scope: "controller",
-          status: "pass",
-          detail: `secret ${secret.name} ${secret.version} exists${meta.lastSet ? `, last set ${meta.lastSet}` : ""}`,
-          version: secret.version,
-        });
+        for (const net of machine.nets) {
+          const none = net.egress === "none";
+          results.push({
+            id: `egress:${net.name}`,
+            scope: "controller",
+            status: none ? "pass" : "fail",
+            reason: none ? undefined : "EGRESS_NOT_NONE",
+            detail: none
+              ? `net ${net.name} egress is none`
+              : `net ${net.name} egress is ${Array.isArray(net.egress) ? "rules" : net.egress}, fork can reach out before release`,
+          });
+        }
       }
-    }
 
-    // Guard scope: point-to-secret dependencies, issue #2089 shape.
-    if (this.pointId) {
-      results.push(...(await this.guard.check(this.adapter, this.pointId)));
+      // Controller scope: zero public routes before release.
+      const routes = await this.adapter.listRoutes(machineId);
+      results.push({
+        id: "routes",
+        scope: "controller",
+        status: routes.length === 0 ? "pass" : "fail",
+        reason: routes.length === 0 ? undefined : "PUBLIC_ROUTE_ATTACHED",
+        detail:
+          routes.length === 0
+            ? "no public port or host routed to this fork"
+            : `${routes.length} public route(s) already point at this fork`,
+      });
+
+      // Controller scope: secret and store existence plus last-set metadata.
+      for (const secret of this.policy.secrets) {
+        const meta = await this.adapter.secretMeta(secret.storeId, secret.name);
+        if (!meta.storeExists) {
+          results.push({
+            id: `secret-meta:${secret.name}`,
+            scope: "controller",
+            status: "fail",
+            reason: "SECRET_STORE_MISSING",
+            detail: `store for secret ${secret.name} ${secret.version} is gone, fork would start with it unset`,
+            version: secret.version,
+          });
+        } else if (!meta.exists) {
+          results.push({
+            id: `secret-meta:${secret.name}`,
+            scope: "controller",
+            status: "fail",
+            reason: "SECRET_MISSING",
+            detail: `secret ${secret.name} ${secret.version} is gone from its store`,
+            version: secret.version,
+          });
+        } else {
+          results.push({
+            id: `secret-meta:${secret.name}`,
+            scope: "controller",
+            status: "pass",
+            detail: `secret ${secret.name} ${secret.version} exists${meta.lastSet ? `, last set ${meta.lastSet}` : ""}`,
+            version: secret.version,
+          });
+        }
+      }
+    } catch (error) {
+      results.push({
+        id: "control-plane",
+        scope: "controller",
+        status: "fail",
+        reason: "CONTROL_PLANE_ERROR",
+        detail: `control-plane check failed: ${(error as Error).message}`,
+      });
     }
 
     // Guest scope: inside checker attestation. Dead or stalled checker
@@ -174,6 +209,7 @@ export class Porta {
       pidFile: this.policy.app.pidFile,
       processMatch: this.policy.app.processMatch,
       secrets: this.policy.secrets.map((s) => ({
+        key: secretTargetKey(s),
         name: s.name,
         kind: s.kind,
         path: s.path,
@@ -181,9 +217,11 @@ export class Porta {
       })),
       revokedPaths: this.policy.revokedPaths,
     };
-    let guest: CheckerOutput;
+
+    const remediated = new Set<string>();
+    let guest: CheckerOutput | null = null;
     try {
-      guest = await this.adapter.execChecker(this.machineId, input);
+      guest = await this.adapter.execChecker(machineId, input);
     } catch {
       results.push({
         id: "checker",
@@ -192,20 +230,68 @@ export class Porta {
         reason: "CHECKER_NO_ATTESTATION",
         detail: "inside checker gave no valid fresh attestation, egress stays none and no route is added",
       });
-      return results;
     }
 
-    results.push(...this.identityChecks(guest));
-    results.push(...this.secretChecks(guest, runNonce));
-    results.push(...this.revokedChecks(guest));
-    results.push(...this.processChecks(guest));
+    if (guest) {
+      if (!this.fixApplied && guest.process) {
+        this.preFixProcess = {
+          pid: guest.process.pid,
+          startTicks: guest.process.startTicks,
+        };
+      }
+      const secretResults = this.secretChecks(guest, runNonce);
+      if (this.fixApplied) {
+        this.collectRemediated(secretResults, remediated);
+      }
+      results.push(...this.identityChecks(guest));
+      results.push(...secretResults);
+      results.push(...this.revokedChecks(guest));
+      results.push(...this.processChecks(guest));
+    }
+
+    // Guard scope: point-to-secret dependencies, issue #2089 shape.
+    // Rotated dependencies pass once every matching secret digest is verified live in the guest.
+    if (this.pointId) {
+      try {
+        results.push(...(await this.guard.check(this.adapter, this.pointId, remediated)));
+      } catch (error) {
+        results.push({
+          id: "control-plane:guard",
+          scope: "controller",
+          status: "fail",
+          reason: "CONTROL_PLANE_ERROR",
+          detail: `point-to-secret guard check failed: ${(error as Error).message}`,
+        });
+      }
+    }
+
     return results;
+  }
+
+  private collectRemediated(secretResults: CheckResult[], out: Set<string>): void {
+    const groups = new Map<string, boolean[]>();
+    for (let i = 0; i < this.policy.secrets.length; i += 1) {
+      const secret = this.policy.secrets[i]!;
+      const res = secretResults[i]!;
+      const key = `${secret.storeId}:${secret.name}`;
+      const list = groups.get(key) ?? [];
+      list.push(res.status === "pass");
+      groups.set(key, list);
+    }
+    for (const [key, statuses] of groups) {
+      if (statuses.length > 0 && statuses.every(Boolean)) {
+        out.add(key);
+      }
+    }
   }
 
   private identityChecks(guest: CheckerOutput): CheckResult[] {
     const results: CheckResult[] = [];
     const parent = this.policy.parent;
+    let allIdentityPassed = true;
+
     if (!guest.machineIdHash) {
+      allIdentityPassed = false;
       results.push({
         id: "identity:machine-id",
         scope: "guest",
@@ -214,6 +300,7 @@ export class Porta {
         detail: "machine-id could not be read inside the fork",
       });
     } else if (guest.machineIdHash === parent.machineIdHash) {
+      allIdentityPassed = false;
       results.push({
         id: "identity:machine-id",
         scope: "guest",
@@ -230,29 +317,53 @@ export class Porta {
       });
     }
 
-    const sharedKeys = guest.sshHostKeyFingerprints.filter((k) =>
-      parent.sshHostKeyFingerprints.includes(k),
-    );
-    results.push({
-      id: "identity:ssh-host-keys",
-      scope: "guest",
-      status: sharedKeys.length === 0 ? "pass" : "fail",
-      reason: sharedKeys.length === 0 ? undefined : "SSH_HOST_KEY_COLLISION",
-      detail:
-        sharedKeys.length === 0
-          ? "ssh host keys differ from parent"
-          : "fork ssh host key equals a parent host key, copied by the point",
-    });
+    if (parent.sshHostKeyFingerprints.length > 0 && guest.sshHostKeyFingerprints.length === 0) {
+      allIdentityPassed = false;
+      results.push({
+        id: "identity:ssh-host-keys",
+        scope: "guest",
+        status: "fail",
+        reason: "SSH_HOST_KEYS_MISSING",
+        detail: "ssh host keys are missing or unreadable inside the fork",
+      });
+    } else {
+      const sharedKeys = guest.sshHostKeyFingerprints.filter((k) =>
+        parent.sshHostKeyFingerprints.includes(k),
+      );
+      if (sharedKeys.length > 0) allIdentityPassed = false;
+      results.push({
+        id: "identity:ssh-host-keys",
+        scope: "guest",
+        status: sharedKeys.length === 0 ? "pass" : "fail",
+        reason: sharedKeys.length === 0 ? undefined : "SSH_HOST_KEY_COLLISION",
+        detail:
+          sharedKeys.length === 0
+            ? "ssh host keys differ from parent"
+            : "fork ssh host key equals a parent host key, copied by the point",
+      });
+    }
 
     if (parent.appIdHash) {
-      const same = guest.appIdHash === parent.appIdHash;
-      results.push({
-        id: "identity:app-id",
-        scope: "guest",
-        status: same ? "fail" : "pass",
-        reason: same ? "APP_ID_COLLISION" : undefined,
-        detail: same ? "fork app id equals the parent app id" : "app id differs from parent",
-      });
+      if (!guest.appIdHash) {
+        allIdentityPassed = false;
+        results.push({
+          id: "identity:app-id",
+          scope: "guest",
+          status: "fail",
+          reason: "APP_ID_MISSING",
+          detail: "app id is missing or unreadable inside the fork",
+        });
+      } else {
+        const same = guest.appIdHash === parent.appIdHash;
+        if (same) allIdentityPassed = false;
+        results.push({
+          id: "identity:app-id",
+          scope: "guest",
+          status: same ? "fail" : "pass",
+          reason: same ? "APP_ID_COLLISION" : undefined,
+          detail: same ? "fork app id equals the parent app id" : "app id differs from parent",
+        });
+      }
     }
 
     if (this.policy.requireGenerationChange) {
@@ -260,6 +371,7 @@ export class Porta {
         !guest.generationId ||
         (this.policy.parentGenerationId !== undefined &&
           guest.generationId === this.policy.parentGenerationId);
+      if (unchanged) allIdentityPassed = false;
       results.push({
         id: "identity:generation-id",
         scope: "guest",
@@ -281,6 +393,7 @@ export class Porta {
       const collisions = this.ledger
         .collisions(this.machineId, fingerprint)
         .filter((c) => c.entry.role === "fork");
+      if (collisions.length > 0) allIdentityPassed = false;
       results.push({
         id: "ledger:siblings",
         scope: "ledger",
@@ -291,19 +404,31 @@ export class Porta {
             ? "no identity collision with recorded siblings"
             : `identity collides with sibling ${collisions[0]!.entry.machineId} on ${collisions[0]!.fields.join(", ")}`,
       });
-      if (collisions.length === 0 && guest.machineIdHash !== parent.machineIdHash) {
+      // Only record accepted fork identities so refused forks never pollute the ledger.
+      if (allIdentityPassed) {
         this.ledger.record({ machineId: this.machineId, role: "fork", fingerprint });
       }
     }
     return results;
   }
 
+  private secretCheckId(secret: SecretExpectation, nameCounts: Map<string, number>): string {
+    return (nameCounts.get(secret.name) ?? 0) > 1
+      ? `secret-digest:${secret.kind}:${secret.name}`
+      : `secret-digest:${secret.name}`;
+  }
+
   private secretChecks(guest: CheckerOutput, runNonce: string): CheckResult[] {
+    const nameCounts = new Map<string, number>();
+    for (const secret of this.policy.secrets) {
+      nameCounts.set(secret.name, (nameCounts.get(secret.name) ?? 0) + 1);
+    }
     return this.policy.secrets.map((secret) => {
-      const proof = guest.proofs[secret.name];
+      const targetKey = secretTargetKey(secret);
+      const proof = guest.proofs[targetKey];
       const match = verifyProof(runNonce, secret.expectedDigest, proof);
       return {
-        id: `secret-digest:${secret.name}`,
+        id: this.secretCheckId(secret, nameCounts),
         scope: "guest" as const,
         status: match ? ("pass" as const) : ("fail" as const),
         reason: match
@@ -367,8 +492,20 @@ export class Porta {
         detail: `app process pid ${guest.process.pid} started ${new Date(guest.process.startTimeMs).toISOString()}`,
       },
     ];
-    if (this.fixTimestampMs > 0) {
-      const restarted = guest.process.startTimeMs > this.fixTimestampMs;
+    if (this.fixApplied) {
+      let restarted: boolean;
+      if (this.preFixProcess) {
+        const replaced =
+          guest.process.pid !== this.preFixProcess.pid ||
+          guest.process.startTicks > this.preFixProcess.startTicks;
+        const afterFix =
+          this.fixGuestTicks === null || guest.process.startTicks >= this.fixGuestTicks;
+        restarted = replaced && afterFix;
+      } else if (this.fixGuestTicks !== null) {
+        restarted = guest.process.startTicks >= this.fixGuestTicks;
+      } else {
+        restarted = guest.process.startTimeMs > this.fixTimestampMs;
+      }
       results.push({
         id: "process:restarted-after-fix",
         scope: "guest",
@@ -388,66 +525,106 @@ export class Porta {
    * live process. A fix that cannot complete stays refused.
    */
   async fix(): Promise<CheckResult[]> {
+    const machineId = this.requireMachineId();
     this.machine.move("FIXING");
+    this.fixApplied = true;
     this.fixTimestampMs = Date.now();
-    const machine = await this.adapter.getMachine(this.machineId);
-    for (const net of machine.nets) {
-      if (net.egress !== "none") {
-        await this.adapter.setEgress(this.machineId, net.name, "none");
-        this.fixes.push(`locked egress to none on net ${net.name}`);
+    this.fixGuestTicks = null;
+
+    try {
+      const machine = await this.adapter.getMachine(machineId);
+      for (const net of machine.nets) {
+        if (net.egress !== "none") {
+          await this.adapter.setEgress(machineId, net.name, "none");
+          this.fixes.push(`locked egress to none on net ${net.name}`);
+        }
       }
+    } catch (error) {
+      this.fixes.push(`fix failure: egress lockdown failed: ${(error as Error).message}`);
     }
+
     const env = this.policy.secrets
       .filter((s) => s.kind === "env")
       .map((s) => ({ name: s.name, storeId: s.storeId }));
     const files = this.policy.secrets
       .filter((s) => s.kind === "file" && s.path)
       .map((s) => ({ path: s.path!, storeId: s.storeId, name: s.name }));
-    if (env.length > 0 || files.length > 0) {
-      await this.adapter.applySecrets(this.machineId, env, files);
-      this.fixes.push("applied fresh secret references");
+    if (env.length > 0 || files.length > 0 || this.policy.revokedPaths.length > 0) {
+      try {
+        await this.adapter.applySecrets(machineId, env, files);
+        this.fixes.push("applied fresh secret references");
+      } catch (error) {
+        this.fixes.push(`fix failure: apply secrets failed: ${(error as Error).message}`);
+      }
     }
-    const fixed = await this.adapter.execFix(this.machineId, {
-      machineIdPath: this.policy.identity.machineIdPath,
-      sshHostKeyPaths: this.policy.identity.sshHostKeyPaths,
-      appIdPath: this.policy.app.appIdPath,
-      revokedPaths: this.policy.revokedPaths,
-      restartCommand: this.policy.app.restartCommand,
-    });
-    this.fixes.push(...fixed.actions);
-    for (const failure of fixed.failures) {
-      this.fixes.push(`fix failure: ${failure}`);
+
+    try {
+      const fixed = await this.adapter.execFix(machineId, {
+        machineIdPath: this.policy.identity.machineIdPath,
+        sshHostKeyPaths: this.policy.identity.sshHostKeyPaths,
+        appIdPath: this.policy.app.appIdPath,
+        revokedPaths: this.policy.revokedPaths,
+        restartCommand: this.policy.app.restartCommand,
+      });
+      this.fixGuestTicks = fixed.guestFixTicks ?? null;
+      this.fixes.push(...fixed.actions);
+      for (const failure of fixed.failures) {
+        this.fixes.push(`fix failure: ${failure}`);
+      }
+    } catch (error) {
+      this.fixes.push(`fix failure: guest fixer failed: ${(error as Error).message}`);
     }
+
     return this.check();
   }
 
   /**
    * Release: real egress first, then route traffic. Any failure rolls
-   * egress straight back to none and records RELEASE_FAILED_ROLLED_BACK.
-   * A failed release never leaves a fork with live egress.
+   * egress straight back to none and records RELEASE_FAILED_ROLLED_BACK,
+   * or RELEASE_FAILED_ROLLBACK_FAILED if the rollback itself fails.
    */
   async release(): Promise<Receipt> {
-    if (this.checks.some((c) => c.status === "fail")) {
-      throw new Error("porta gate: release refused, checks are failing");
+    const machineId = this.requireMachineId();
+    if (this.checks.length === 0 || this.checks.some((c) => c.status === "fail")) {
+      throw new Error("porta gate: release refused, checks are missing or failing");
     }
+    const targetNet =
+      this.policy.release.netName ??
+      this.policy.release.route?.net ??
+      this.lastMachineNets[0] ??
+      this.netName;
+
     this.machine.move("RELEASING");
-    this.releaseInfo.attempted = true;
+    this.releaseInfo = {
+      attempted: true,
+      egressApplied: false,
+      routed: false,
+      rolledBack: false,
+    };
+
     try {
-      await this.adapter.setEgress(this.machineId, this.netName, this.policy.release.egress);
+      await this.adapter.setEgress(machineId, targetNet, this.policy.release.egress);
       this.releaseInfo.egressApplied = true;
       if (this.policy.release.route) {
-        await this.adapter.route(this.policy.release.route, this.machineId);
+        await this.adapter.route(this.policy.release.route, machineId);
         this.releaseInfo.routed = true;
       }
       this.machine.move("RELEASED");
     } catch {
-      try {
-        await this.adapter.setEgress(this.machineId, this.netName, "none");
-      } catch {
-        // Rollback failure is recorded in the receipt state either way.
+      if (!this.releaseInfo.egressApplied) {
+        this.releaseInfo.rolledBack = true;
+        this.machine.move("RELEASE_FAILED_ROLLED_BACK");
+      } else {
+        try {
+          await this.adapter.setEgress(machineId, targetNet, "none");
+          this.releaseInfo.rolledBack = true;
+          this.machine.move("RELEASE_FAILED_ROLLED_BACK");
+        } catch (rollbackError) {
+          this.releaseInfo.rolledBack = false;
+          this.releaseInfo.rollbackError = (rollbackError as Error).message;
+          this.machine.move("RELEASE_FAILED_ROLLBACK_FAILED");
+        }
       }
-      this.releaseInfo.rolledBack = true;
-      this.machine.move("RELEASE_FAILED_ROLLED_BACK");
     }
     return this.receipt();
   }

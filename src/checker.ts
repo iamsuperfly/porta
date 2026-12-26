@@ -15,10 +15,23 @@ import { proofFor } from "./hmac.js";
  */
 
 export interface CheckerSecretTarget {
+  /** Unique target key so env/file or multi-store secrets sharing a name do not collide. */
+  key: string;
   name: string;
   kind: "env" | "file";
   path?: string;
   policySalt: string;
+}
+
+export function secretTargetKey(target: {
+  kind: "env" | "file";
+  storeId?: string;
+  name: string;
+  path?: string;
+}): string {
+  return target.kind === "file"
+    ? `file:${target.storeId ?? ""}:${target.name}:${target.path ?? ""}`
+    : `env:${target.storeId ?? ""}:${target.name}`;
 }
 
 export interface CheckerInput {
@@ -39,7 +52,8 @@ export interface GuestSnapshot {
   sshHostKeyFingerprints: string[];
   appId: string | null;
   generationId: string | null;
-  process: { pid: number; startTimeMs: number } | null;
+  process: { pid: number; startTimeMs: number; startTicks: number } | null;
+  uptimeTicks?: number;
   /** Live app process environment. Values stay inside the guest, only proofs leave. */
   processEnv: Record<string, string>;
   /** Secret file contents by path. Values stay inside the guest, only proofs leave. */
@@ -53,8 +67,9 @@ export interface CheckerOutput {
   sshHostKeyFingerprints: string[];
   appIdHash: string | null;
   generationId: string | null;
-  process: { pid: number; startTimeMs: number } | null;
-  /** Proof hex per secret name, null when the live value is missing. */
+  process: { pid: number; startTimeMs: number; startTicks: number } | null;
+  uptimeTicks?: number;
+  /** Proof hex per target.key, null when the live value is missing. */
   proofs: Record<string, string | null>;
   revokedPresent: string[];
   openRevoked: { pid: number; path: string }[];
@@ -73,7 +88,7 @@ export function runChecker(input: CheckerInput, guest: GuestSnapshot): CheckerOu
         : target.path
           ? guest.secretFiles[target.path]
           : null;
-    proofs[target.name] =
+    proofs[target.key] =
       live === undefined || live === null
         ? null
         : proofFor(target.policySalt, input.runNonce, live);
@@ -84,6 +99,7 @@ export function runChecker(input: CheckerInput, guest: GuestSnapshot): CheckerOu
     appIdHash: guest.appId ? sha256Hex(guest.appId.trim()) : null,
     generationId: guest.generationId,
     process: guest.process,
+    uptimeTicks: guest.uptimeTicks,
     proofs,
     revokedPresent: guest.revokedPresent,
     openRevoked: guest.openRevoked,

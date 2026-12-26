@@ -258,3 +258,191 @@ test("public route already attached refuses", async () => {
   const receipt = await porta.gate();
   assert.ok(receipt.refusalReasons.includes("PUBLIC_ROUTE_ATTACHED"));
 });
+
+test("regression: missing ssh host keys fail closed", async () => {
+  const { fake, policy } = setup();
+  fake.guest("mch_parent1").sshHostKeyFingerprints = [];
+  const porta = new Porta({ adapter: fake, policy });
+  await porta.forkQuarantined("pnt_parent1", "fork-no-ssh");
+  const receipt = await porta.gate();
+  assert.equal(receipt.state, "REFUSED");
+  assert.ok(receipt.refusalReasons.includes("SSH_HOST_KEYS_MISSING"));
+});
+
+test("regression: missing app id fails closed when parent has one", async () => {
+  const { fake, policy } = setup();
+  fake.guest("mch_parent1").appId = null;
+  const porta = new Porta({ adapter: fake, policy });
+  await porta.forkQuarantined("pnt_parent1", "fork-no-appid");
+  const receipt = await porta.gate();
+  assert.equal(receipt.state, "REFUSED");
+  assert.ok(receipt.refusalReasons.includes("APP_ID_MISSING"));
+});
+
+test("regression: without app restart, pending env secrets never pass and restart check fails", async () => {
+  const { fake, policy } = setup();
+  fake.guest("mch_parent1").processEnv.API_KEY = "stale-value";
+  policy.app.restartCommand = undefined;
+  const porta = new Porta({ adapter: fake, policy });
+  await porta.forkQuarantined("pnt_parent1", "fork-no-restart");
+  const receipt = await porta.gate({ fix: true, release: true });
+  assert.equal(receipt.state, "REFUSED");
+  assert.ok(receipt.refusalReasons.includes("PROCESS_NOT_RESTARTED"));
+  assert.ok(receipt.refusalReasons.includes("ENV_SECRET_DIGEST_MISMATCH"));
+});
+
+test("regression: monotonic guest ticks prove restart even when guest wall clock lags host", async () => {
+  const { fake, policy } = setup();
+  const baseExecFix = fake.execFix.bind(fake);
+  fake.execFix = async (machineId, input) => {
+    const out = await baseExecFix(machineId, input);
+    const proc = fake.guest(machineId).process;
+    if (proc) proc.startTimeMs = Date.now() - 10 * 60_000;
+    return out;
+  };
+  const porta = new Porta({ adapter: fake, policy });
+  await porta.forkQuarantined("pnt_parent1", "fork-clock-skew");
+  const receipt = await porta.gate({ fix: true, release: true });
+  assert.equal(receipt.state, "RELEASED");
+});
+
+test("regression: rollback failure reports RELEASE_FAILED_ROLLBACK_FAILED honestly", async () => {
+  const { fake, policy } = setup();
+  const porta = new Porta({ adapter: fake, policy });
+  const machine = await porta.forkQuarantined("pnt_parent1", "fork-rb-fail");
+  fake.failRoutes(machine.id);
+  fake.failRollback(machine.id);
+  const receipt = await porta.gate({ fix: true, release: true });
+  assert.equal(receipt.state, "RELEASE_FAILED_ROLLBACK_FAILED");
+  assert.equal(receipt.release.egressApplied, true);
+  assert.equal(receipt.release.rolledBack, false);
+  assert.ok(receipt.release.rollbackError);
+  assert.ok(renderReceipt(receipt).includes("Manual check required"));
+});
+
+test("regression: empty nets fail closed with NO_NETWORK_ATTACHED", async () => {
+  const { fake, policy } = setup();
+  const porta = new Porta({ adapter: fake, policy });
+  const machine = await porta.forkQuarantined("pnt_parent1", "fork-no-nets");
+  fake.dropNets(machine.id);
+  const receipt = await porta.gate();
+  assert.equal(receipt.state, "REFUSED");
+  assert.ok(receipt.refusalReasons.includes("NO_NETWORK_ATTACHED"));
+});
+
+test("regression: adopted raw fork on eth0 locks down and releases on eth0", async () => {
+  const { fake, policy } = setup();
+  policy.release.route = { type: "port", id: "prt_eth0", net: "eth0", port: 8080 };
+  const raw = fake.rawFork("pnt_parent1", "raw-eth0", "eth0");
+  assert.equal(raw.nets[0]!.egress, "all");
+  const porta = new Porta({ adapter: fake, policy });
+  porta.adopt(raw.id, "pnt_parent1");
+  const refused = await porta.gate();
+  assert.equal(refused.state, "REFUSED");
+  assert.ok(refused.refusalReasons.includes("EGRESS_NOT_NONE"));
+
+  const released = await porta.gate({ fix: true, release: true });
+  assert.equal(released.state, "RELEASED");
+  assert.equal(released.release.egressApplied, true);
+  assert.equal(released.release.routed, true);
+  const view = await fake.getMachine(raw.id);
+  assert.deepEqual(view.nets[0]!.egress, policy.release.egress);
+});
+
+test("regression: rotated secret passes guard after fix and live digest proof", async () => {
+  const { fake, policy, salt } = setup();
+  const guard = new PointSecretGuard();
+  const meta = await fake.secretMeta("sto_main", "API_KEY");
+  guard.register("pnt_parent1", [
+    { storeId: "sto_main", name: "API_KEY", version: "v1", lastSetAtCapture: meta.lastSet },
+  ]);
+  fake.rotateSecret("sto_main", "API_KEY", "rotated-value");
+  policy.secrets[0]!.expectedDigest = expectedDigest(salt, "rotated-value");
+  const porta = new Porta({ adapter: fake, policy, guard });
+  await porta.forkQuarantined("pnt_parent1", "fork-rot-fix");
+  const refused = await porta.gate();
+  assert.equal(refused.state, "REFUSED");
+  assert.ok(refused.refusalReasons.includes("POINT_SECRET_STALE"));
+  assert.ok(refused.refusalReasons.includes("ENV_SECRET_DIGEST_MISMATCH"));
+
+  const released = await porta.gate({ fix: true, release: true });
+  assert.equal(released.state, "RELEASED");
+  assert.ok(!released.refusalReasons.includes("POINT_SECRET_STALE"));
+});
+
+test("regression: dead guest during execFix transitions cleanly to REFUSED instead of throwing", async () => {
+  const { fake, policy } = setup();
+  const porta = new Porta({ adapter: fake, policy });
+  const machine = await porta.forkQuarantined("pnt_parent1", "fork-dead-fix");
+  await porta.gate();
+  fake.killChecker(machine.id);
+  await porta.fix();
+  const receipt = porta.receipt();
+  assert.equal(receipt.state, "REFUSED");
+  assert.ok(receipt.refusalReasons.includes("CHECKER_NO_ATTESTATION"));
+  assert.ok(receipt.fixes.some((f) => f.includes("guest fixer failed")));
+});
+
+test("regression: refused fork with copied ssh host key does not pollute sibling ledger", async () => {
+  const { fake, policy } = setup();
+  const ledger = new Ledger();
+  const porta = new Porta({ adapter: fake, policy, ledger });
+  const machine = await porta.forkQuarantined("pnt_parent1", "fork-bad-ssh");
+  fake.guest(machine.id).machineId = "fresh-machine-id-only";
+  const receipt = await porta.gate();
+  assert.equal(receipt.state, "REFUSED");
+  assert.ok(receipt.refusalReasons.includes("SSH_HOST_KEY_COLLISION"));
+  assert.equal(ledger.entries.filter((e) => e.role === "fork").length, 0);
+});
+
+test("regression: env and file secrets sharing the same name do not overwrite proofs", async () => {
+  const { fake, policy, salt } = setup();
+  fake.seedStore("sto_main", { SHARED: "env-secret-value" });
+  fake.seedStore("sto_files", { SHARED: "file-secret-value" });
+  fake.guest("mch_parent1").processEnv.SHARED = "env-secret-value";
+  fake.guest("mch_parent1").secretFiles["/run/secrets/shared"] = "wrong-file-value";
+  policy.secrets = [
+    {
+      name: "SHARED",
+      storeId: "sto_main",
+      kind: "env",
+      version: "v1",
+      policySalt: salt,
+      expectedDigest: expectedDigest(salt, "env-secret-value"),
+    },
+    {
+      name: "SHARED",
+      storeId: "sto_files",
+      kind: "file",
+      path: "/run/secrets/shared",
+      version: "v1",
+      policySalt: salt,
+      expectedDigest: expectedDigest(salt, "file-secret-value"),
+    },
+  ];
+  const porta = new Porta({ adapter: fake, policy });
+  await porta.forkQuarantined("pnt_parent1", "fork-dup-name");
+  const receipt = await porta.gate();
+  const envCheck = receipt.checks.find((c) => c.id === "secret-digest:env:SHARED")!;
+  const fileCheck = receipt.checks.find((c) => c.id === "secret-digest:file:SHARED")!;
+  assert.equal(envCheck.status, "pass");
+  assert.equal(fileCheck.status, "fail");
+});
+
+test("regression: HMAC validates hex strictly", () => {
+  const salt = freshSalt();
+  const nonce = freshNonce();
+  const digest = expectedDigest(salt, "val");
+  assert.equal(verifyProof(nonce, digest, "z".repeat(64)), false);
+  assert.equal(verifyProof(nonce, "z".repeat(64), proofFor(salt, nonce, "val")), false);
+  assert.equal(verifyProof("", digest, proofFor(salt, nonce, "val")), false);
+  assert.throws(() => proofFor("", nonce, "val"));
+  assert.throws(() => proofFor("not-hex", nonce, "val"));
+  assert.throws(() => proofFor(salt, "abc", "val"));
+});
+
+test("regression: importing guest module does not block on stdin", async () => {
+  const mod = await import("../src/guest.js");
+  assert.equal(typeof mod.gatherGuest, "function");
+  assert.equal(typeof mod.fixGuest, "function");
+});

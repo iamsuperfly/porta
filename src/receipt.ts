@@ -31,6 +31,11 @@ export function renderReceipt(receipt: Receipt): string {
     lines.push(`Released: egress applied${receipt.release.routed ? ", traffic routed" : ""}.`);
   } else if (receipt.state === "RELEASE_FAILED_ROLLED_BACK") {
     lines.push(`Release failed and egress was rolled back to none.`);
+  } else if (receipt.state === "RELEASE_FAILED_ROLLBACK_FAILED") {
+    const extra = receipt.release.rollbackError ? ` (${receipt.release.rollbackError})` : "";
+    lines.push(
+      `Release failed AND egress rollback failed${extra}. Manual check required: egress may still be open.`,
+    );
   }
   return lines.join("\n") + "\n";
 }

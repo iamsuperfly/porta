@@ -7,10 +7,13 @@ import type { EgressPolicy, MachineView, RouteTarget, RouteView, SecretMeta } fr
 interface FakeMachine {
   view: MachineView;
   guest: GuestSnapshot;
+  pendingEnv: Record<string, string>;
+  ticks: number;
   checkerAlive: boolean;
   /** When true, execFix cannot remove revoked files, the issue #2090 shape. */
   revokedStuck: boolean;
   routeFailure: boolean;
+  rollbackFailure: boolean;
 }
 
 interface FakeSecret {
@@ -59,9 +62,12 @@ export class FakeControlPlane implements VirtaxAdapter {
     this.machines.set(id, {
       view: { id, name: "parent", phase: "running", nets: [{ name: "main", networkId: "net_parent", egress: "all" }] },
       guest: this.guestFrom(guest),
+      pendingEnv: {},
+      ticks: 1000,
       checkerAlive: true,
       revokedStuck: false,
       routeFailure: false,
+      rollbackFailure: false,
     });
     return id;
   }
@@ -70,9 +76,13 @@ export class FakeControlPlane implements VirtaxAdapter {
     return {
       machineId: partial.machineId ?? "parent-machine-id",
       sshHostKeyFingerprints: partial.sshHostKeyFingerprints ?? ["SHA256:parenthostkey"],
-      appId: partial.appId ?? "parent-app-id",
-      generationId: partial.generationId ?? "gen-parent",
-      process: partial.process ?? { pid: 100, startTimeMs: Date.now() - 60_000 },
+      appId: partial.appId !== undefined ? partial.appId : "parent-app-id",
+      generationId: partial.generationId !== undefined ? partial.generationId : "gen-parent",
+      process:
+        partial.process !== undefined
+          ? partial.process
+          : { pid: 100, startTimeMs: Date.now() - 60_000, startTicks: 500 },
+      uptimeTicks: partial.uptimeTicks ?? 1000,
       processEnv: partial.processEnv ?? {},
       secretFiles: partial.secretFiles ?? {},
       revokedPresent: partial.revokedPresent ?? [],
@@ -107,12 +117,21 @@ export class FakeControlPlane implements VirtaxAdapter {
       phase: "running",
       nets: [{ name: options.netName, networkId: options.networkId, egress: "none" }],
     };
-    this.machines.set(id, { view, guest, checkerAlive: true, revokedStuck: false, routeFailure: false });
+    this.machines.set(id, {
+      view,
+      guest,
+      pendingEnv: {},
+      ticks: guest.uptimeTicks ?? 1000,
+      checkerAlive: true,
+      revokedStuck: false,
+      routeFailure: false,
+      rollbackFailure: false,
+    });
     return structuredClone(view);
   }
 
   /** Raw virtax fork with default settings: egress resets open, identity copied. For adopt-and-inspect. */
-  rawFork(pointId: string, name: string): MachineView {
+  rawFork(pointId: string, name: string, netName = "main"): MachineView {
     const parentId = pointId.replace(/^pnt_/, "mch_");
     const id = `mch_raw${++this.counter}`;
     const guest = this.forkGuest(parentId);
@@ -121,9 +140,18 @@ export class FakeControlPlane implements VirtaxAdapter {
       id,
       name,
       phase: "running",
-      nets: [{ name: "main", networkId: "net_shared", egress: "all" }],
+      nets: [{ name: netName, networkId: "net_shared", egress: "all" }],
     };
-    this.machines.set(id, { view, guest, checkerAlive: true, revokedStuck: false, routeFailure: false });
+    this.machines.set(id, {
+      view,
+      guest,
+      pendingEnv: {},
+      ticks: guest.uptimeTicks ?? 1000,
+      checkerAlive: true,
+      revokedStuck: false,
+      routeFailure: false,
+      rollbackFailure: false,
+    });
     return structuredClone(view);
   }
 
@@ -136,6 +164,9 @@ export class FakeControlPlane implements VirtaxAdapter {
   async setEgress(machineId: string, netName: string, egress: EgressPolicy): Promise<void> {
     const machine = this.machines.get(machineId);
     if (!machine) throw new Error(`no machine ${machineId}`);
+    if (egress === "none" && machine.rollbackFailure) {
+      throw new Error("egress rollback failed: control node unreachable");
+    }
     const net = machine.view.nets.find((n) => n.name === netName);
     if (!net) throw new Error(`no net ${netName} on ${machineId}`);
     net.egress = egress;
@@ -167,12 +198,11 @@ export class FakeControlPlane implements VirtaxAdapter {
   ): Promise<void> {
     const machine = this.machines.get(machineId);
     if (!machine) throw new Error(`no machine ${machineId}`);
-    // Fresh references land in the machine environment. The running process
-    // still holds its copied environment until restart, which is exactly why
-    // Porta rechecks the live process after fixing.
+    // Fresh env references are staged until the app process restarts, matching
+    // real Linux behavior where the running process keeps its inherited environ.
     for (const item of env) {
       const secret = this.stores.get(item.storeId)?.get(item.name);
-      if (secret) machine.guest.processEnv[item.name] = secret.value;
+      if (secret) machine.pendingEnv[item.name] = secret.value;
     }
     for (const item of files) {
       const secret = this.stores.get(item.storeId)?.get(item.name);
@@ -184,12 +214,15 @@ export class FakeControlPlane implements VirtaxAdapter {
     const machine = this.machines.get(machineId);
     if (!machine) throw new Error(`no machine ${machineId}`);
     if (!machine.checkerAlive) throw new Error("exec timed out: guest checker gave no answer");
+    machine.guest.uptimeTicks = ++machine.ticks;
     return runChecker(input, machine.guest);
   }
 
   async execFix(machineId: string, input: FixInput): Promise<FixOutput> {
     const machine = this.machines.get(machineId);
     if (!machine) throw new Error(`no machine ${machineId}`);
+    if (!machine.checkerAlive) throw new Error("exec timed out: guest fixer gave no answer");
+    const guestFixTicks = ++machine.ticks;
     const actions: string[] = [];
     const failures: string[] = [];
     machine.guest.machineId = randomUUID().replace(/-/g, "");
@@ -210,10 +243,19 @@ export class FakeControlPlane implements VirtaxAdapter {
       }
     }
     if (input.restartCommand) {
-      machine.guest.process = { pid: (machine.guest.process?.pid ?? 100) + 1, startTimeMs: Date.now() + 5 };
+      for (const [key, value] of Object.entries(machine.pendingEnv)) {
+        machine.guest.processEnv[key] = value;
+      }
+      machine.pendingEnv = {};
+      machine.guest.process = {
+        pid: (machine.guest.process?.pid ?? 100) + 1,
+        startTimeMs: Date.now() + 5,
+        startTicks: ++machine.ticks,
+      };
       actions.push("restarted app process");
     }
-    return { actions, failures };
+    machine.guest.uptimeTicks = machine.ticks;
+    return { actions, failures, guestFixTicks };
   }
 
   /** Test controls. */
@@ -225,6 +267,12 @@ export class FakeControlPlane implements VirtaxAdapter {
   }
   failRoutes(machineId: string): void {
     this.machines.get(machineId)!.routeFailure = true;
+  }
+  failRollback(machineId: string): void {
+    this.machines.get(machineId)!.rollbackFailure = true;
+  }
+  dropNets(machineId: string): void {
+    this.machines.get(machineId)!.view.nets = [];
   }
   guest(machineId: string): GuestSnapshot {
     return this.machines.get(machineId)!.guest;

@@ -4,10 +4,12 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { runChecker, type CheckerInput, type GuestSnapshot } from "./checker.js";
 
 /**
@@ -15,7 +17,6 @@ import { runChecker, type CheckerInput, type GuestSnapshot } from "./checker.js"
  * This file is the entry the controller invokes as:
  *   node /opt/porta/guest.js check   (input JSON on stdin, output JSON on stdout)
  *   node /opt/porta/guest.js fix     (input JSON on stdin, output JSON on stdout)
- * Deploying it into the guest image is an operator step, see README gaps.
  * Inputs ride stdin only, never argv or env.
  */
 
@@ -43,29 +44,45 @@ function bootTimeMs(): number {
   return match ? Number(match[1]) * 1000 : 0;
 }
 
-function processStartMs(pid: number): number | null {
+function processStartTicks(pid: number): number | null {
   const stat = readText(`/proc/${pid}/stat`);
   if (!stat) return null;
   // Field 22 is starttime in clock ticks since boot. Comm may hold spaces, parse after last paren.
   const afterComm = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
   const startTicks = Number(afterComm[19]);
   if (!Number.isFinite(startTicks)) return null;
-  const ticksPerSecond = 100;
-  return bootTimeMs() + (startTicks / ticksPerSecond) * 1000;
+  return startTicks;
+}
+
+function guestUptimeTicks(): number | null {
+  const uptime = readText("/proc/uptime");
+  if (!uptime) return null;
+  const seconds = Number(uptime.trim().split(/\s+/)[0]);
+  if (!Number.isFinite(seconds)) return null;
+  return Math.floor(seconds * 100);
 }
 
 function findPid(input: CheckerInput): number | null {
+  const selfPids = new Set([process.pid, process.ppid]);
   if (input.pidFile) {
     const text = readText(input.pidFile);
     const pid = text ? Number(text.trim()) : NaN;
-    if (Number.isInteger(pid) && existsSync(`/proc/${pid}`)) return pid;
+    if (Number.isInteger(pid) && pid > 0 && !selfPids.has(pid) && existsSync(`/proc/${pid}`)) {
+      return pid;
+    }
+    return null;
   }
   if (input.processMatch) {
     for (const entry of readdirSync("/proc")) {
       if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (selfPids.has(pid)) continue;
       const cmdline = readText(`/proc/${entry}/cmdline`);
-      if (cmdline && cmdline.replace(/\0/g, " ").includes(input.processMatch)) {
-        return Number(entry);
+      if (!cmdline) continue;
+      const text = cmdline.replace(/\0/g, " ");
+      if (text.includes("guest.js")) continue;
+      if (text.includes(input.processMatch)) {
+        return pid;
       }
     }
   }
@@ -83,10 +100,26 @@ function processEnv(pid: number): Record<string, string> {
   return env;
 }
 
+function canonicalPath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
 function openRevoked(revokedPaths: string[]): { pid: number; path: string }[] {
+  const targetSet = new Set<string>();
+  for (const p of revokedPaths) {
+    targetSet.add(p);
+    targetSet.add(canonicalPath(p));
+  }
+  const seen = new Set<string>();
   const out: { pid: number; path: string }[] = [];
   for (const entry of readdirSync("/proc")) {
     if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid) continue;
     let fds: string[] = [];
     try {
       fds = readdirSync(`/proc/${entry}/fd`);
@@ -101,7 +134,15 @@ function openRevoked(revokedPaths: string[]): { pid: number; path: string }[] {
         continue;
       }
       const clean = target.replace(/ \(deleted\)$/, "");
-      if (revokedPaths.includes(clean)) out.push({ pid: Number(entry), path: clean });
+      const canon = canonicalPath(clean);
+      const matched = targetSet.has(clean) ? clean : targetSet.has(canon) ? canon : null;
+      if (matched) {
+        const key = `${pid}:${matched}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ pid, path: matched });
+        }
+      }
     }
   }
   return out;
@@ -109,11 +150,11 @@ function openRevoked(revokedPaths: string[]): { pid: number; path: string }[] {
 
 export function gatherGuest(input: CheckerInput): GuestSnapshot {
   const pid = findPid(input);
+  const startTicks = pid ? (processStartTicks(pid) ?? 0) : 0;
   const secretFiles: Record<string, string | null> = {};
   for (const target of input.secrets) {
     if (target.kind === "file" && target.path) {
-      const content = readText(target.path);
-      secretFiles[target.path] = content === null ? null : content.replace(/\n$/, "");
+      secretFiles[target.path] = readText(target.path);
     }
   }
   return {
@@ -123,7 +164,8 @@ export function gatherGuest(input: CheckerInput): GuestSnapshot {
       .filter((f): f is string => f !== null),
     appId: input.appIdPath ? readText(input.appIdPath) : null,
     generationId: readText(input.generationIdPath)?.trim() ?? null,
-    process: pid ? { pid, startTimeMs: processStartMs(pid) ?? 0 } : null,
+    process: pid ? { pid, startTimeMs: bootTimeMs() + (startTicks / 100) * 1000, startTicks } : null,
+    uptimeTicks: guestUptimeTicks() ?? undefined,
     processEnv: pid ? processEnv(pid) : {},
     secretFiles,
     revokedPresent: input.revokedPaths.filter((p) => existsSync(p)),
@@ -142,11 +184,13 @@ export interface FixInput {
 export interface FixOutput {
   actions: string[];
   failures: string[];
+  guestFixTicks?: number;
 }
 
 export function fixGuest(input: FixInput): FixOutput {
   const actions: string[] = [];
   const failures: string[] = [];
+  const guestFixTicks = guestUptimeTicks() ?? undefined;
   try {
     writeFileSync(input.machineIdPath, randomUUID().replace(/-/g, "") + "\n");
     actions.push("renewed machine-id");
@@ -160,6 +204,16 @@ export function fixGuest(input: FixInput): FixOutput {
     }
     execFileSync("ssh-keygen", ["-A"], { stdio: "ignore" });
     actions.push("renewed ssh host keys");
+    try {
+      execFileSync(
+        "/bin/sh",
+        ["-c", "systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || pkill -HUP sshd 2>/dev/null || true"],
+        { stdio: "ignore" },
+      );
+      actions.push("reloaded sshd");
+    } catch {
+      // sshd may not be running in minimal OCI images.
+    }
   } catch (error) {
     failures.push(`ssh host key renewal failed: ${(error as Error).message}`);
   }
@@ -191,7 +245,7 @@ export function fixGuest(input: FixInput): FixOutput {
       failures.push(`app restart failed: ${(error as Error).message}`);
     }
   }
-  return { actions, failures };
+  return { actions, failures, guestFixTicks };
 }
 
 async function readStdin(): Promise<string> {
@@ -200,10 +254,15 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-const mode = process.argv[2];
-if (mode === "check" || mode === "fix") {
-  const input = JSON.parse(await readStdin());
-  const output =
-    mode === "check" ? runChecker(input as CheckerInput, gatherGuest(input as CheckerInput)) : fixGuest(input as FixInput);
-  process.stdout.write(JSON.stringify(output) + "\n");
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]!).href;
+if (isMain) {
+  const mode = process.argv[2];
+  if (mode === "check" || mode === "fix") {
+    const input = JSON.parse(await readStdin());
+    const output =
+      mode === "check"
+        ? runChecker(input as CheckerInput, gatherGuest(input as CheckerInput))
+        : fixGuest(input as FixInput);
+    process.stdout.write(JSON.stringify(output) + "\n");
+  }
 }

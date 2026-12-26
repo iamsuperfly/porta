@@ -18,7 +18,16 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
  * ever holds the raw secret or a raw SHA-256 of it.
  */
 
+function isEvenHex(value: string): boolean {
+  return value.length > 0 && value.length % 2 === 0 && /^[0-9a-f]+$/i.test(value);
+}
+
+function isSha256Hex(value: string): boolean {
+  return /^[0-9a-f]{64}$/i.test(value);
+}
+
 export function hmacHex(keyHex: string, data: Buffer | string): string {
+  if (!isEvenHex(keyHex)) throw new Error("porta hmac: key must be non-empty even-length hex");
   return createHmac("sha256", Buffer.from(keyHex, "hex")).update(data).digest("hex");
 }
 
@@ -29,6 +38,8 @@ export function expectedDigest(policySaltHex: string, secretValue: string): stri
 
 /** Guest side: proof for one live secret value. */
 export function proofFor(policySaltHex: string, runNonceHex: string, liveSecret: string): string {
+  if (!isEvenHex(policySaltHex)) throw new Error("porta hmac: policySalt must be non-empty even-length hex");
+  if (!isEvenHex(runNonceHex)) throw new Error("porta hmac: runNonce must be non-empty even-length hex");
   const inner = createHmac("sha256", Buffer.from(policySaltHex, "hex"))
     .update(liveSecret)
     .digest();
@@ -41,16 +52,13 @@ export function verifyProof(
   expectedDigestHex: string,
   proofHex: string | null | undefined,
 ): boolean {
-  if (!proofHex) return false;
+  if (!proofHex || !isEvenHex(runNonceHex) || !isSha256Hex(expectedDigestHex) || !isSha256Hex(proofHex)) {
+    return false;
+  }
   const wanted = createHmac("sha256", Buffer.from(runNonceHex, "hex"))
     .update(Buffer.from(expectedDigestHex, "hex"))
     .digest();
-  let given: Buffer;
-  try {
-    given = Buffer.from(proofHex, "hex");
-  } catch {
-    return false;
-  }
+  const given = Buffer.from(proofHex, "hex");
   if (given.length !== wanted.length) return false;
   return timingSafeEqual(given, wanted);
 }

@@ -64,7 +64,8 @@ npm run demo
 ## How the gate works
 
 States: `QUARANTINED`, `CHECKING`, `REFUSED`, `FIXING`, `RECHECKING`,
-`RELEASING`, `RELEASED`, `RELEASE_FAILED_ROLLED_BACK`.
+`RELEASING`, `RELEASED`, `RELEASE_FAILED_ROLLED_BACK`,
+`RELEASE_FAILED_ROLLBACK_FAILED`.
 
 1. Quarantined fork. Own network, egress none from boot, no public port or
    host routed. Nothing reaches it, it reaches nothing.
@@ -80,9 +81,11 @@ States: `QUARANTINED`, `CHECKING`, `REFUSED`, `FIXING`, `RECHECKING`,
 4. Fix. Lock egress down, renew identity, apply fresh secret references,
    remove revoked files, restart the app process so parent identity and old
    secrets held in copied memory die with the old process, then recheck
-   everything including the live process.
+   everything including the live process using monotonic guest ticks.
 5. Release. Real egress first, then route traffic. Any failure rolls egress
-   straight back to none and records `RELEASE_FAILED_ROLLED_BACK`.
+   straight back to none and records `RELEASE_FAILED_ROLLED_BACK`. If the
+   rollback itself fails, Porta reports `RELEASE_FAILED_ROLLBACK_FAILED`
+   honestly with `rolledBack: false` so an operator knows to inspect egress.
 
 Secret proof is a two-step HMAC. The operator gives the controller a policy
 salt and an expected digest, never the raw secret. The checker receives the
@@ -137,11 +140,17 @@ adapter in `src/sdk-adapter.ts` maps Porta operations to real SDK calls:
 
 - `network.create` for the quarantine network
 - `point.get`, `image.point`, `machine.create` with `device.net` egress
-  false for the quarantined fork
+  false and `{ wait: true, signal: AbortSignal.timeout(...) }` for the
+  quarantined fork
 - `machine.get` and `machine.setEgress` for egress policy
 - `port.list`, `host.list`, `port.point`, `host.point` for routes
-- `secret.get` and `secret.getStore` for secret metadata, never values
-- `machine.setEnvironment` to apply fresh secret references
+- `secret.get` and `secret.getStore` for secret metadata, never values,
+  classifying missing resources with `failed(err, "missing")`
+- `machine.setEnvironment` preserving existing plain string env vars when
+  applying fresh secret references
+- `machine.fs.exists`, `machine.fs.mkdir`, and `machine.fs.write` to install
+  `/opt/porta/{package.json,guest.js,checker.js,hmac.js}` automatically on
+  OCI forks when missing
 - `machine.exec` with input on stdin for the inside checker and fixer
 
 Gaps found in the SDK, plainly:
@@ -152,10 +161,9 @@ Gaps found in the SDK, plainly:
   tracks dependencies itself.
 - Secret `usedBy` lists machines, certificates, issuers, and registry
   credentials, not points. That is issue #2089.
-- `machine.setEnvironment` replaces the whole environment, so policy must
-  list every env secret and secret file the app needs.
-- The guest checker script must exist at `/opt/porta/guest.js` in the guest
-  image. Porta does not install it yet.
+- Auto-installing `/opt/porta/guest.js` via `machine.fs.write`, live egress
+  mutability, and switch-traffic onto a running fork are all SDK calls,
+  untested on a real cluster until proof runs.
 
 ## Real cluster proof
 

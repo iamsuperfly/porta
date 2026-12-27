@@ -183,6 +183,10 @@ install, no nested QEMU:
   reproduced. Secret store deletion refused while a point used it.
   Reported issue #2089 fixed as tested.
 - External curl through the routed port reached the released fork.
+- Dead checker fails closed: guest script missing, verdict REFUSED with
+  CHECKER_NO_ATTESTATION, egress stayed none, no route added.
+- Release rollback: route failed after egress opened, verdict
+  RELEASE_FAILED_ROLLED_BACK, egress verified back to none live.
 
 ## Honest limits
 
@@ -190,8 +194,8 @@ install, no nested QEMU:
   wedge. The wedge is the refusal gate tied to virtax points, secret
   references, egress, and traffic routing before a fork receives traffic.
 - The fake control plane proves gate logic. Real cluster proof covers the
-  cases listed above on virtax 0.1.23. Host route, EFI fork, dead checker
-  on real cluster, and release rollback on real cluster stay unproven.
+  cases listed above on virtax 0.1.23. Host route and EFI fork stay
+  unproven on a real cluster.
 - Renewing files is not enough while the copied process holds parent
   identity and old secrets in memory. Porta requires a restart after fixing
   and proves it from the live process start time, or refuses.

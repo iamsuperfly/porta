@@ -5,8 +5,8 @@
  * Frankfurt machine, native install, no nested QEMU). See README.md for the
  * recorded outcomes.
  *
- * Still unproven on a real cluster: host route, EFI fork, dead checker on a
- * real cluster, and release rollback on a real cluster.
+ * Dead checker and release rollback proven on a real cluster 27 Dec 2026.
+ * Still unproven on a real cluster: host route and EFI fork.
  *
  * Guarded: refuses to run unless PORTA_REAL_CLUSTER=1 and VIRTAX_API are set,
  * so nobody fires it at a cluster by accident.
@@ -28,7 +28,7 @@ import { renderVerdict } from "../src/verdict.js";
 
 if (process.env.PORTA_REAL_CLUSTER !== "1") {
   console.log(
-    "Real-cluster proof runner (proven on virtax 0.1.23, 27 Dec 2026; host route, EFI fork, dead checker, and rollback on a real cluster remain unproven).",
+    "Real-cluster proof runner (proven on virtax 0.1.23, 27 Dec 2026; host route and EFI fork remain unproven on a real cluster).",
   );
   console.log(
     "Set PORTA_REAL_CLUSTER=1, VIRTAX_API, PORTA_POLICY=/path/to/policy.private.json, and PORTA_POINT=pnt_... to run.",

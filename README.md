@@ -20,7 +20,7 @@ live process, and only then opens egress and routes traffic.
 - [Policy](#policy)
 - [Virtax SDK surface](#virtax-sdk-surface)
 - [Real cluster proof](#real-cluster-proof)
-- [Limits](#limits)
+- [Honest limits](#honest-limits)
 - [License](#license)
 
 ## Overview
@@ -120,9 +120,10 @@ Each case runs on the fake control plane in `npm test`:
 
 ## Verdict
 
-Every run ends in a verdict a judge can recheck: JSON plus a human-readable
-check table with named refusal reasons, fix actions, and the release outcome.
-Secret checks show `digestMatch` and version label only.
+Every run ends refused or released. The verdict lists each check, each
+failure by name, the fix actions taken, and the release outcome, as a table
+and as JSON. Secret checks show `digestMatch` and the version label only.
+Secret values never appear.
 
 ## Policy
 
@@ -175,7 +176,7 @@ running fork, point memory resume behaviour, generation id source, checker
 deployment, and the nested install path on boxd machines. Nothing in this
 repo claims real-cluster results yet.
 
-## Limits
+## Honest limits
 
 - Identity reset scripts exist outside virtax. Regeneration alone is not the
   wedge. The wedge is the refusal gate tied to virtax points, secret

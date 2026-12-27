@@ -28,17 +28,17 @@ live process, and only then opens egress and routes traffic.
 A virtax point is a snapshot with memory. Forks made from one point carry
 leftovers the platform does not stop at the door:
 
-- Identity is copied. Virtax gives a fork new addresses and a new generation
-  id, but does not touch `/etc/machine-id`. SSH host keys, app ids, and
-  anything generated at first boot are the same in every fork of one point.
+- Identity is copied. Virtax gives a fork new addresses, but does not touch
+  `/etc/machine-id`. SSH host keys, app ids, boot id, and anything generated
+  at first boot are the same in every fork of one point. Proven on virtax
+  0.1.23, 27 Dec 2026.
 - Egress resets open. A net's egress is not taken over by a fork. The new
   machine lets everything out unless egress is given again at create.
-- Secret deletion ignores points. Reported in virtax issue #2089: secrets
-  and stores referenced by a point can be deleted, and a fork then starts
-  reporting success with env secrets unset and secret files stale.
-- Revoked secret files stay readable. Reported in issue #2090: removing
-  secret files reports success while the files stay readable until cold
-  stop and start.
+  Proven on 0.1.23: a raw fork came up with egress open.
+- Stale secrets ride in copied memory. Rotate a secret after point capture
+  and the fork process still carries the old env value until restart.
+  Proven on 0.1.23: point at v1, store rotated to v3, fork process env
+  still v1. Secret files in a point are held by every fork of that point.
 - Guest hooks cannot block. A hook that fails or runs long holds nothing up,
   so a gate living only inside the machine is a warning, not a gate.
 
@@ -103,11 +103,13 @@ until egress is locked down and every check passes.
 Each case runs on the fake control plane in `npm test`:
 
 - Copied identity: machine-id, SSH host keys, and app id equal the parent.
-- Deleted secret store still referenced by a point, issue #2089 shape.
+- Deleted secret store still referenced by a point. Fake case from reported
+  issue #2089, fixed on virtax 0.1.23 as tested.
 - Stale env secret: presence passes, digest refuses.
 - Stale secret file after rotation.
-- Revoked secret file still readable and held open, issue #2090 shape,
-  including a stuck removal that must stay refused.
+- Revoked secret file still readable and held open, including a stuck
+  removal that must stay refused. Fake case from reported issue #2090, not
+  reproduced on virtax 0.1.23.
 - Egress open by default on a raw fork, through the adopt path.
 - Dead checker: no attestation, egress stays none, no route.
 - Release rollback: routing fails after egress opens, egress returns to none.
@@ -156,34 +158,39 @@ adapter in `src/sdk-adapter.ts` maps Porta operations to real SDK calls:
 
 Gaps found in the SDK, plainly:
 
-- No generation id in the SDK. The checker reads a guest path from policy,
-  unverified until real cluster proof.
+- No generation id in the SDK and no guest path found on 0.1.23. Boot id is
+  copied by forks, so generation change checks stay off.
 - Point objects expose no secret references, so the point-to-secret guard
   tracks dependencies itself.
-- Secret `usedBy` lists machines, certificates, issuers, and registry
-  credentials, not points. That is issue #2089.
-- Auto-installing `/opt/porta/guest.js` via `machine.fs.write`, live egress
-  mutability, and switch-traffic onto a running fork are all SDK calls,
-  untested on a real cluster until proof runs.
+- Secret `usedBy` included the point on 0.1.23 and store deletion was
+  refused while in use. Reported issue #2089 is fixed as tested.
+- Guest install, live egress mutability, and switch-traffic onto a running
+  fork were proven on a real cluster, 27 Dec 2026.
 
 ## Real cluster proof
 
-`scripts/proof-real-cluster.ts` is a guarded skeleton, untested until a
-virtax cluster is available. It lists the exact checks to run first: copied
-identity, egress none from boot, deleted store and rotated secret cases,
-revoked file behaviour, live egress mutability, switch-traffic onto a
-running fork, point memory resume behaviour, generation id source, checker
-deployment, and the nested install path on boxd machines. Nothing in this
-repo claims real-cluster results yet.
+Proven on virtax 0.1.23 on a boxd Frankfurt machine, 27 Dec 2026, native
+install, no nested QEMU:
+
+- Porta gate run RELEASED, 14 checks pass. Adopt raw fork REFUSED, 5 named
+  reasons: egress open, machine-id collision, SSH host key collision, app
+  id collision, env secret digest mismatch.
+- Quarantined fork egress none from boot, fetch fails. Live egress open,
+  fetch 200, no restart. Back to none, fetch fails.
+- Point memory resumes, counter continues. Reported issue #2189 not
+  reproduced. Revoked secret file removal worked. Reported issue #2090 not
+  reproduced. Secret store deletion refused while a point used it.
+  Reported issue #2089 fixed as tested.
+- External curl through the routed port reached the released fork.
 
 ## Honest limits
 
 - Identity reset scripts exist outside virtax. Regeneration alone is not the
   wedge. The wedge is the refusal gate tied to virtax points, secret
   references, egress, and traffic routing before a fork receives traffic.
-- The fake control plane proves gate logic, not virtax behaviour. Reported
-  issues #2089, #2090, and #2189 are reproduced in the fake from their
-  reports and stay unproven on real virtax until cluster proof runs.
+- The fake control plane proves gate logic. Real cluster proof covers the
+  cases listed above on virtax 0.1.23. Host route, EFI fork, dead checker
+  on real cluster, and release rollback on real cluster stay unproven.
 - Renewing files is not enough while the copied process holds parent
   identity and old secrets in memory. Porta requires a restart after fixing
   and proves it from the live process start time, or refuses.

@@ -90,8 +90,12 @@ export class SdkAdapter implements VirtaxAdapter {
     netName: string;
   }): Promise<MachineView> {
     const point = await this.client.point.get(options.pointId as PointId);
+    // Real cluster proof 27 Dec 2026: virtax refuses a fork whose net name
+    // does not line up with the point (devices-do-not-line-up). The point
+    // shape carries the net name the parent used, use that, not a guess.
+    const pointNet = point.shape.devices.find((d) => d.kind === "net");
     const netDevice = this.client.machine.device.net({
-      name: options.netName,
+      name: pointNet?.name ?? options.netName,
       network: options.networkId as NetworkId,
       egress: false,
     });
@@ -254,7 +258,7 @@ export class SdkAdapter implements VirtaxAdapter {
       { input: JSON.stringify(input), timeout: 30 },
     );
     if (ran.code !== 0) {
-      throw new Error(`guest ${mode} exited ${ran.code}`);
+      throw new Error(`guest ${mode} exited ${ran.code}: ${new TextDecoder().decode(ran.errors).trim().split("\n").pop() ?? ""}`);
     }
     return JSON.parse(new TextDecoder().decode(ran.output)) as T;
   }

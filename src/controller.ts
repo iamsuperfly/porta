@@ -143,6 +143,17 @@ export class Porta {
         }
       }
 
+      // Adopted raw fork: record open egress above, then lock it down now.
+      // Real cluster proof 27 Dec 2026: refusal alone left egress all.
+      if (this.adopted) {
+        for (const net of machine.nets) {
+          if (net.egress !== "none") {
+            await this.adapter.setEgress(machineId, net.name, "none");
+            this.fixes.push(`locked egress to none on net ${net.name}`);
+          }
+        }
+      }
+
       // Controller scope: zero public routes before release.
       const routes = await this.adapter.listRoutes(machineId);
       results.push({
@@ -222,13 +233,13 @@ export class Porta {
     let guest: CheckerOutput | null = null;
     try {
       guest = await this.adapter.execChecker(machineId, input);
-    } catch {
+    } catch (error) {
       results.push({
         id: "checker",
         scope: "guest",
         status: "fail",
         reason: "CHECKER_NO_ATTESTATION",
-        detail: "inside checker gave no valid fresh attestation, egress stays none and no route is added",
+        detail: `inside checker gave no valid fresh attestation (${(error as Error).message}), egress stays none and no route is added`,
       });
     }
 

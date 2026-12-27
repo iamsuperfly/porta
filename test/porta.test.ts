@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -445,4 +446,115 @@ test("regression: importing guest module does not block on stdin", async () => {
   const mod = await import("../src/guest.js");
   assert.equal(typeof mod.gatherGuest, "function");
   assert.equal(typeof mod.fixGuest, "function");
+});
+
+test("regression: adopted raw fork egress is locked to none on first refusal before fix", async () => {
+  const { fake, policy } = setup();
+  const raw = fake.rawFork("pnt_parent1", "raw-lock-now");
+  assert.equal(raw.nets[0]!.egress, "all");
+  const porta = new Porta({ adapter: fake, policy });
+  porta.adopt(raw.id, "pnt_parent1");
+  const refused = await porta.gate();
+  assert.equal(refused.state, "REFUSED");
+  assert.ok(refused.refusalReasons.includes("EGRESS_NOT_NONE"));
+  const view = await fake.getMachine(raw.id);
+  assert.equal(view.nets[0]!.egress, "none");
+});
+
+test("regression: non-adopted drifted fork fails EGRESS_NOT_NONE and locks egress immediately", async () => {
+  const { fake, policy } = setup();
+  const porta = new Porta({ adapter: fake, policy });
+  const machine = await porta.forkQuarantined("pnt_parent1", "fork-drifted");
+  await fake.setEgress(machine.id, "main", "all");
+  const refused = await porta.gate();
+  assert.equal(refused.state, "REFUSED");
+  assert.ok(refused.refusalReasons.includes("EGRESS_NOT_NONE"));
+  const view = await fake.getMachine(machine.id);
+  assert.equal(view.nets[0]!.egress, "none");
+});
+
+test("regression: emergency egress lockdown failure does not skip routes or secret-meta checks", async () => {
+  const { fake, policy } = setup();
+  const raw = fake.rawFork("pnt_parent1", "raw-lock-fail");
+  fake.failRollback(raw.id);
+  const porta = new Porta({ adapter: fake, policy });
+  porta.adopt(raw.id, "pnt_parent1");
+  const refused = await porta.gate();
+  assert.equal(refused.state, "REFUSED");
+  assert.ok(refused.refusalReasons.includes("EGRESS_NOT_NONE"));
+  assert.ok(refused.checks.some((c) => c.id === "routes"));
+  assert.ok(refused.checks.some((c) => c.id === "secret-meta:API_KEY"));
+  assert.ok(refused.fixes.some((f) => f.includes("emergency egress lock failed")));
+});
+
+test("regression: release net mismatch fails during check with RELEASE_NET_NOT_FOUND", async () => {
+  const { fake, policy } = setup();
+  policy.release.route = { type: "port", id: "prt_badnet", net: "eth9", port: 8080 };
+  const porta = new Porta({ adapter: fake, policy });
+  await porta.forkQuarantined("pnt_parent1", "fork-bad-relnet");
+  const refused = await porta.gate();
+  assert.equal(refused.state, "REFUSED");
+  assert.ok(refused.refusalReasons.includes("RELEASE_NET_NOT_FOUND"));
+});
+
+test("regression: renderVerdict escapes pipes and newlines in table cells", () => {
+  const rendered = renderVerdict({
+    tool: "porta",
+    rule: "No fork goes live with its parent identity, stale secrets, or open egress.",
+    machineId: "mch_test",
+    adopted: false,
+    state: "REFUSED",
+    startedAt: new Date().toISOString(),
+    finishedAt: new Date().toISOString(),
+    checks: [
+      {
+        id: "checker",
+        scope: "guest",
+        status: "fail",
+        reason: "CHECKER_NO_ATTESTATION",
+        detail: "bad | stderr\nline two",
+      },
+    ],
+    fixes: [],
+    refusalReasons: ["CHECKER_NO_ATTESTATION"],
+    release: { attempted: false, egressApplied: false, routed: false, rolledBack: false },
+  });
+  const row = rendered.split("\n").find((l) => l.startsWith("| checker |"))!;
+  assert.ok(row.includes("bad \\| stderr line two"));
+  const unescapedPipes = row.match(/(?<!\\)\|/g) ?? [];
+  assert.equal(unescapedPipes.length, 5);
+});
+
+test("regression: fixGuest handles custom sshHostKeyPaths safely based on ssh-keygen availability", async () => {
+  const { fixGuest } = await import("../src/guest.js");
+  const dir = mkdtempSync(join(tmpdir(), "porta-ssh-"));
+  const machineIdPath = join(dir, "machine-id");
+  const privPath = join(dir, "custom_ed25519_key");
+  const pubPath = `${privPath}.pub`;
+  writeFileSync(machineIdPath, "old-id\n");
+  writeFileSync(privPath, "OLD-PRIV\n");
+  writeFileSync(pubPath, "ssh-ed25519 OLD-PUB\n");
+
+  let hasKeygen = false;
+  try {
+    execFileSync("/bin/sh", ["-c", "command -v ssh-keygen"], { stdio: "ignore" });
+    hasKeygen = true;
+  } catch {
+    hasKeygen = false;
+  }
+
+  const out = fixGuest({
+    machineIdPath,
+    sshHostKeyPaths: [pubPath],
+    revokedPaths: [],
+  });
+
+  if (hasKeygen) {
+    assert.ok(existsSync(pubPath));
+    assert.notEqual(readFileSync(pubPath, "utf8"), "ssh-ed25519 OLD-PUB\n");
+    assert.ok(out.actions.includes("renewed ssh host keys"));
+  } else {
+    assert.equal(readFileSync(pubPath, "utf8"), "ssh-ed25519 OLD-PUB\n");
+    assert.ok(out.failures.some((f) => f.includes("ssh-keygen not found")));
+  }
 });

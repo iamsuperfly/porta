@@ -198,21 +198,54 @@ export function fixGuest(input: FixInput): FixOutput {
     failures.push(`machine-id renewal failed: ${(error as Error).message}`);
   }
   try {
-    for (const pub of input.sshHostKeyPaths) {
-      rmSync(pub, { force: true });
-      rmSync(pub.replace(/\.pub$/, ""), { force: true });
-    }
-    execFileSync("ssh-keygen", ["-A"], { stdio: "ignore" });
-    actions.push("renewed ssh host keys");
+    let hasKeygen = false;
     try {
-      execFileSync(
-        "/bin/sh",
-        ["-c", "systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || pkill -HUP sshd 2>/dev/null || true"],
-        { stdio: "ignore" },
-      );
-      actions.push("reloaded sshd");
+      execFileSync("/bin/sh", ["-c", "command -v ssh-keygen"], { stdio: "ignore" });
+      hasKeygen = true;
     } catch {
-      // sshd may not be running in minimal OCI images.
+      hasKeygen = false;
+    }
+    if (!hasKeygen) {
+      failures.push("ssh host key renewal failed: ssh-keygen not found");
+    } else {
+      const standardPaths: string[] = [];
+      const customPaths: string[] = [];
+      for (const p of input.sshHostKeyPaths) {
+        const pubPath = p.endsWith(".pub") ? p : `${p}.pub`;
+        if (pubPath.startsWith("/etc/ssh/ssh_host_")) standardPaths.push(pubPath);
+        else customPaths.push(pubPath);
+      }
+      if (standardPaths.length > 0) {
+        for (const pub of standardPaths) {
+          rmSync(pub, { force: true });
+          rmSync(pub.slice(0, -4), { force: true });
+        }
+        execFileSync("ssh-keygen", ["-A"], { stdio: "ignore" });
+      }
+      for (const pub of customPaths) {
+        const priv = pub.slice(0, -4);
+        rmSync(pub, { force: true });
+        rmSync(priv, { force: true });
+        const keyType = priv.includes("rsa")
+          ? "rsa"
+          : priv.includes("ecdsa")
+            ? "ecdsa"
+            : "ed25519";
+        execFileSync("ssh-keygen", ["-q", "-t", keyType, "-N", "", "-f", priv], {
+          stdio: "ignore",
+        });
+      }
+      actions.push("renewed ssh host keys");
+      try {
+        execFileSync(
+          "/bin/sh",
+          ["-c", "systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || pkill -HUP sshd 2>/dev/null || true"],
+          { stdio: "ignore" },
+        );
+        actions.push("reloaded sshd");
+      } catch {
+        // sshd may not be running in minimal OCI images.
+      }
     }
   } catch (error) {
     failures.push(`ssh host key renewal failed: ${(error as Error).message}`);

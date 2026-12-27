@@ -16,7 +16,7 @@
     "demo": "npm run build && node dist/src/cli.js demo"
   },
   "dependencies": {
-    "virtax": "^0.1.21"
+    "virtax": "^0.1.23"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

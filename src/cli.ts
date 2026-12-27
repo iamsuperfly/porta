@@ -26,6 +26,7 @@ async function demo(): Promise<void> {
       appIdHash: createHash("sha256").update("parent-app-id").digest("hex"),
     },
     parentGenerationId: "gen-parent",
+    // Fake demo exercises generation change; real virtax 0.1.23 has no guest generation id path, so set false there.
     requireGenerationChange: true,
     secrets: [
       {

@@ -1,5 +1,9 @@
 import type { Verdict } from "./types.js";
 
+function escapeCell(text: string): string {
+  return text.replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|");
+}
+
 /** Human-readable check table for the verdict. No secret material, ever. */
 export function renderVerdict(verdict: Verdict): string {
   const lines: string[] = [];
@@ -16,7 +20,9 @@ export function renderVerdict(verdict: Verdict): string {
       check.digestMatch !== undefined
         ? ` digestMatch=${check.digestMatch} version=${check.version ?? ""}`
         : "";
-    lines.push(`| ${check.id} | ${check.scope} | ${result} | ${check.detail}${digest} |`);
+    lines.push(
+      `| ${escapeCell(check.id)} | ${check.scope} | ${escapeCell(result)} | ${escapeCell(`${check.detail}${digest}`)} |`,
+    );
   }
   if (verdict.fixes.length > 0) {
     lines.push(``);

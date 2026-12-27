@@ -141,15 +141,31 @@ export class Porta {
               : `net ${net.name} egress is ${Array.isArray(net.egress) ? "rules" : net.egress}, fork can reach out before release`,
           });
         }
-      }
 
-      // Adopted raw fork: record open egress above, then lock it down now.
-      // Real cluster proof 27 Dec 2026: refusal alone left egress all.
-      if (this.adopted) {
+        const configuredReleaseNet = this.policy.release.netName ?? this.policy.release.route?.net;
+        if (configuredReleaseNet && !this.lastMachineNets.includes(configuredReleaseNet)) {
+          results.push({
+            id: `release-net:${configuredReleaseNet}`,
+            scope: "controller",
+            status: "fail",
+            reason: "RELEASE_NET_NOT_FOUND",
+            detail: `release net ${configuredReleaseNet} not found on machine (available: ${this.lastMachineNets.join(", ")})`,
+          });
+        }
+
+        // Record open egress above, then lock any open net down immediately
+        // (adopted raw fork or drifted net). Isolated try/catch ensures a
+        // lockdown failure never aborts remaining control-plane checks.
         for (const net of machine.nets) {
           if (net.egress !== "none") {
-            await this.adapter.setEgress(machineId, net.name, "none");
-            this.fixes.push(`locked egress to none on net ${net.name}`);
+            try {
+              await this.adapter.setEgress(machineId, net.name, "none");
+              this.fixes.push(`locked egress to none on net ${net.name}`);
+            } catch (lockError) {
+              this.fixes.push(
+                `fix failure: emergency egress lock failed on net ${net.name}: ${(lockError as Error).message}`,
+              );
+            }
           }
         }
       }

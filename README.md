@@ -95,8 +95,9 @@ a proof. The controller verifies in constant time. Verdicts record only
 nonce, and a dead or stalled checker fails closed: no attestation, no route.
 
 Adopt-and-inspect gates an existing raw fork, for example one created with
-virtax defaults where egress reset open. Porta refuses to route traffic to it
-until egress is locked down and every check passes.
+virtax defaults where egress reset open. It records `EGRESS_NOT_NONE`, locks
+egress down to none immediately during check and refusal, and refuses to
+route traffic until every check passes.
 
 ## Attack cases
 

@@ -90,15 +90,18 @@ export class SdkAdapter implements VirtaxAdapter {
     netName: string;
   }): Promise<MachineView> {
     const point = await this.client.point.get(options.pointId as PointId);
-    // Real cluster proof 27 Dec 2026: virtax refuses a fork whose net name
-    // does not line up with the point (devices-do-not-line-up). The point
-    // shape carries the net name the parent used, use that, not a guess.
-    const pointNet = point.shape.devices.find((d) => d.kind === "net");
-    const netDevice = this.client.machine.device.net({
-      name: pointNet?.name ?? options.netName,
-      network: options.networkId as NetworkId,
-      egress: false,
-    });
+    // Real cluster proof 27 Dec 2026: virtax refuses a fork whose net devices
+    // do not line up with the point (devices-do-not-line-up). Map every net
+    // device from the point shape onto the quarantine network with egress off.
+    const pointNets = point.shape.devices.filter((d) => d.kind === "net");
+    const netNames = pointNets.length > 0 ? pointNets.map((d) => d.name) : [options.netName];
+    const netDevices = netNames.map((name) =>
+      this.client.machine.device.net({
+        name,
+        network: options.networkId as NetworkId,
+        egress: false,
+      }),
+    );
     const waiting = { wait: true as const, signal: AbortSignal.timeout(this.bootTimeoutMs) };
     const arrival =
       point.kind === "oci"
@@ -106,7 +109,7 @@ export class SdkAdapter implements VirtaxAdapter {
             {
               name: options.name,
               from: await this.client.image.point(point),
-              devices: [netDevice],
+              devices: netDevices,
             },
             waiting,
           )
@@ -114,7 +117,7 @@ export class SdkAdapter implements VirtaxAdapter {
             {
               name: options.name,
               from: await this.client.image.point(point),
-              devices: [netDevice],
+              devices: netDevices,
             },
             waiting,
           );
@@ -250,6 +253,17 @@ export class SdkAdapter implements VirtaxAdapter {
     this.installedMachines.add(machineId);
   }
 
+  private sanitizeStderr(raw: Uint8Array): string {
+    const text = new TextDecoder().decode(raw);
+    const lines = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const last = lines.pop() ?? "";
+    const cleaned = last.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+    return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
+  }
+
   private async execGuest<T>(machineId: string, mode: "check" | "fix", input: unknown): Promise<T> {
     await this.ensureGuestInstalled(machineId);
     const ran = await this.client.machine.exec(
@@ -258,7 +272,8 @@ export class SdkAdapter implements VirtaxAdapter {
       { input: JSON.stringify(input), timeout: 30 },
     );
     if (ran.code !== 0) {
-      throw new Error(`guest ${mode} exited ${ran.code}: ${new TextDecoder().decode(ran.errors).trim().split("\n").pop() ?? ""}`);
+      const detail = this.sanitizeStderr(ran.errors);
+      throw new Error(detail ? `guest ${mode} exited ${ran.code}: ${detail}` : `guest ${mode} exited ${ran.code}`);
     }
     return JSON.parse(new TextDecoder().decode(ran.output)) as T;
   }

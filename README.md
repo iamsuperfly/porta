@@ -190,8 +190,8 @@ install, no nested QEMU:
 
 ## Honest limits
 
-- Identity reset scripts exist outside virtax. Regeneration alone is not the
-  wedge. The wedge is the refusal gate tied to virtax points, secret
+- Identity reset scripts exist outside virtax. Regeneration alone is not
+  enough. Porta is the refusal gate tied to virtax points, secret
   references, egress, and traffic routing before a fork receives traffic.
 - The fake control plane proves gate logic. Real cluster proof covers the
   cases listed above on virtax 0.1.23. Host route and EFI fork stay

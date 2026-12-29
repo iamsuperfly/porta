@@ -10,8 +10,17 @@ secret versions, and the egress policy, refuses with named reasons when
 anything is copied, stale, or open, fixes what can be fixed, rechecks the
 live process, and only then opens egress and routes traffic.
 
+## Judges start here
+
+| Try this | What happens | Proof |
+|---|---|---|
+| Watch the demo | Refused, fixed, rechecked, released | https://youtu.be/HJCUQktskv4 |
+| Run the test suite | Attack cases, no cluster needed | 33 tests pass |
+| Run the demo | Refuses first, then releases | Verdict table and JSON |
+
 ## Contents
 
+- [Judges start here](#judges-start-here)
 - [Overview](#overview)
 - [Quick start](#quick-start)
 - [How the gate works](#how-the-gate-works)
@@ -51,15 +60,24 @@ Judges start here. The fake control plane runs the full gate, attack cases
 included, with no cluster and no setup beyond Node 22.
 
 ```sh
+git clone https://github.com/iamsuperfly/porta.git
+cd porta
 npm install
 npm test
 npm run demo
 ```
 
 - `npm test` runs the attack-case suite on the fake control plane.
+  Expected: 33 tests pass, 0 fail.
 - `npm run demo` forks a quarantined machine, refuses it with named
   reasons, fixes it, rechecks the live process, releases it, and prints the
-  verdict table plus verdict JSON.
+  verdict table plus verdict JSON. Expected: first verdict REFUSED, then
+  RELEASED.
+- Fake demo counts differ from real cluster counts. The fake demo shows
+  REFUSED at 7 pass 5 fail, then RELEASED at 13 pass. The real cluster run
+  passed 14 checks, listed under Real cluster proof.
+- The demo generation check pass is fake only. On real virtax 0.1.23 the
+  generation check stays off, as listed under Virtax SDK surface.
 
 ## How the gate works
 

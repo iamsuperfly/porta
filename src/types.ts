@@ -67,7 +67,7 @@ export interface Policy {
   identity: {
     machineIdPath: string;
     sshHostKeyPaths: string[];
-    /** Guest path the generation id is read from. Unverified on virtax, see README gaps. */
+    /** No guest path found on virtax 0.1.23 (boot_id is copied); keep requireGenerationChange false on 0.1.23. */
     generationIdPath: string;
   };
   release: {

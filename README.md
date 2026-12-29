@@ -54,10 +54,13 @@ leftovers the platform does not stop at the door:
 Porta puts the gate outside the machine, where refusal is real. Code decides.
 No AI in the decision path. The refusal is the proof.
 
+All code in this repository was built from scratch in December 2026, with no
+earlier codebase.
+
 ## Quick start
 
-Judges start here. The fake control plane runs the full gate, attack cases
-included, with no cluster and no setup beyond Node 22.
+The fake control plane runs the full gate, attack cases included, with no
+cluster and no setup beyond Node 22.
 
 ```sh
 git clone https://github.com/iamsuperfly/porta.git
@@ -73,9 +76,10 @@ npm run demo
   reasons, fixes it, rechecks the live process, releases it, and prints the
   verdict table plus verdict JSON. Expected: first verdict REFUSED, then
   RELEASED.
-- Fake demo counts differ from real cluster counts. The fake demo shows
-  REFUSED at 7 pass 5 fail, then RELEASED at 13 pass. The real cluster run
-  passed 14 checks, listed under Real cluster proof.
+- Fake demo counts differ from real cluster counts because the real cluster
+  policy checked more targets while keeping the generation check off. The
+  fake demo shows REFUSED at 7 pass 5 fail, then RELEASED at 13 pass. The
+  real cluster run passed 14 checks, listed under Real cluster proof.
 - The demo generation check pass is fake only. On real virtax 0.1.23 the
   generation check stays off, as listed under Virtax SDK surface.
 
@@ -205,6 +209,11 @@ install, no nested QEMU:
   CHECKER_NO_ATTESTATION, egress stayed none, no route added.
 - Release rollback: route failed after egress opened, verdict
   RELEASE_FAILED_ROLLED_BACK, egress verified back to none live.
+- Proof runner: `scripts/proof-real-cluster.ts` (run with
+  `npm run build && node dist/scripts/proof-real-cluster.js`, guarded behind
+  `PORTA_REAL_CLUSTER=1`). It covers the adopt and refuse/fix/release paths;
+  the dead-checker and release-rollback proofs were run separately on the
+  cluster.
 
 ## Honest limits
 

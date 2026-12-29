@@ -25,13 +25,13 @@ export interface VirtaxAdapter {
 
   getMachine(machineId: string): Promise<MachineView>;
 
-  /** SDK: machine.setEgress. Live mutability is unproven until real cluster proof. */
+  /** SDK: machine.setEgress. Live mutability (none to all and back without restart) proven on virtax 0.1.23. */
   setEgress(machineId: string, netName: string, egress: EgressPolicy): Promise<void>;
 
   /** Public ports and hosts currently routed to this machine. SDK: port.list, host.list. */
   listRoutes(machineId: string): Promise<RouteView[]>;
 
-  /** SDK: port.point or host.point. Atomic switch-traffic onto a running fork is unproven. */
+  /** SDK: port.point or host.point. Port switch-traffic onto a running fork proven on virtax 0.1.23; host route remains unproven on a real cluster. */
   route(target: RouteTarget, machineId: string): Promise<void>;
 
   /** Secret metadata only, never the value. SDK: secret.get, secret.getStore. */

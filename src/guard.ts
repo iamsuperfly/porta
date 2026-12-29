@@ -10,14 +10,14 @@ export interface PointSecretDependency {
 }
 
 /**
- * Point-to-secret reference guard, aimed at reported issue #2089: virtax
- * secret deletion does not count references held by points, so a store can
- * vanish while a point still needs it, and forks then start with unset env
- * secrets and stale secret files while reporting success.
+ * Point-to-secret reference guard, originally motivated by reported issue
+ * #2089 (fixed as tested on virtax 0.1.23, where usedBy included points and
+ * store deletion was refused while in use).
  *
- * The SDK point object exposes no secret references, so Porta tracks the
- * dependencies itself at capture time and checks them before any fork from
- * that point is promoted.
+ * The guard remains needed because SDK point objects expose no secret
+ * references, so Porta tracks dependencies itself at capture time to catch
+ * secrets rotated after point capture (POINT_SECRET_STALE) as well as missing
+ * stores or secrets (POINT_SECRET_BROKEN) before any fork is promoted.
  */
 export class PointSecretGuard {
   private deps = new Map<string, PointSecretDependency[]>();

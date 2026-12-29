@@ -5,7 +5,8 @@
  * Frankfurt machine, native install, no nested QEMU). See README.md for the
  * recorded outcomes.
  *
- * Dead checker and release rollback proven on a real cluster 27 Dec 2026.
+ * This script executes the adopt and refuse/fix/release paths. Dead checker
+ * and release rollback were proven separately on a real cluster, 27 Dec 2026.
  * Still unproven on a real cluster: host route and EFI fork.
  *
  * Guarded: refuses to run unless PORTA_REAL_CLUSTER=1 and VIRTAX_API are set,

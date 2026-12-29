@@ -28,15 +28,17 @@ import type { EgressPolicy, MachineView, RouteTarget, RouteView, SecretMeta } fr
  * - secret.get, secret.getStore (secret.ts), machine.setEnvironment (machine.ts)
  *
  * Known gaps, plainly:
- * - The SDK exposes no generation id. The checker reads a guest path from
- *   policy instead, unverified until real cluster proof.
+ * - No generation id in the SDK and no guest path found on virtax 0.1.23
+ *   (boot_id is copied by forks), so requireGenerationChange stays false on
+ *   0.1.23.
  * - Point objects expose no secret references, so the point-to-secret guard
  *   tracks dependencies itself.
- * - Secret usedBy lists machines, certificates, issuers, and registry
- *   credentials, not points. That is reported issue #2089.
- * - Egress mutability on a live machine, switch-traffic onto a running fork,
- *   and auto-installing /opt/porta/guest.js are SDK calls, unproven on a real
- *   cluster until proof runs.
+ * - Secret usedBy included points and store deletion was refused while in use
+ *   on virtax 0.1.23 (reported issue #2089 fixed as tested).
+ * - Live setEgress, port switch-traffic (port.point) onto a running fork, and
+ *   machine.fs auto-install of /opt/porta/guest.js were proven on virtax
+ *   0.1.23 (27 Dec 2026); host route and EFI fork remain unproven on a real
+ *   cluster.
  */
 
 export interface SdkAdapterOptions {

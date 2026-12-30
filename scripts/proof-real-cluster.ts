@@ -7,7 +7,8 @@
  *
  * This script executes the adopt and refuse/fix/release paths. Dead checker
  * and release rollback were proven separately on a real cluster, 27 Dec 2026.
- * Still unproven on a real cluster: host route and EFI fork.
+ * Host route and EFI fork were proven separately on a real cluster,
+ * 29 Dec 2026. See README.md.
  *
  * Guarded: refuses to run unless PORTA_REAL_CLUSTER=1 and VIRTAX_API are set,
  * so nobody fires it at a cluster by accident.
@@ -29,7 +30,7 @@ import { renderVerdict } from "../src/verdict.js";
 
 if (process.env.PORTA_REAL_CLUSTER !== "1") {
   console.log(
-    "Real-cluster proof runner (proven on virtax 0.1.23, 27 Dec 2026; host route and EFI fork remain unproven on a real cluster).",
+    "Real-cluster proof runner (proven on virtax 0.1.23, 27 to 29 Dec 2026, host route and EFI fork included).",
   );
   console.log(
     "Set PORTA_REAL_CLUSTER=1, VIRTAX_API, PORTA_POLICY=/path/to/policy.private.json, and PORTA_POINT=pnt_... to run.",

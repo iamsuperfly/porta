@@ -558,3 +558,21 @@ test("regression: fixGuest handles custom sshHostKeyPaths safely based on ssh-ke
     assert.ok(out.failures.some((f) => f.includes("ssh-keygen not found")));
   }
 });
+
+test("ssh checker route is excluded from public route checks", async () => {
+  const { SdkAdapter } = await import("../src/sdk-adapter.js");
+  const client = {
+    port: {
+      list: async () => [
+        { id: "prt_ssh", to: { machine: "mch_efi", port: 22 } },
+        { id: "prt_app", to: { machine: "mch_efi", port: 8080 } },
+      ],
+    },
+    host: { list: async () => [] },
+  };
+  const adapter = new SdkAdapter(client as never, {
+    ssh: { host: "127.0.0.1", port: 2222, user: "debian", keyPath: "/tmp/key", routePortId: "prt_ssh" },
+  });
+  const routes = await adapter.listRoutes("mch_efi");
+  assert.deepEqual(routes.map((r) => r.id), ["prt_app"]);
+});

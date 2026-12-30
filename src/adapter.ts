@@ -31,7 +31,7 @@ export interface VirtaxAdapter {
   /** Public ports and hosts currently routed to this machine. SDK: port.list, host.list. */
   listRoutes(machineId: string): Promise<RouteView[]>;
 
-  /** SDK: port.point or host.point. Port switch-traffic onto a running fork proven on virtax 0.1.23; host route remains unproven on a real cluster. */
+  /** SDK: port.point or host.point. Port and host switch-traffic onto a running fork proven on virtax 0.1.23, 27 to 29 Dec 2026. */
   route(target: RouteTarget, machineId: string): Promise<void>;
 
   /** Secret metadata only, never the value. SDK: secret.get, secret.getStore. */

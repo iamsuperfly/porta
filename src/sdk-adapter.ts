@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,16 +36,31 @@ import type { EgressPolicy, MachineView, RouteTarget, RouteView, SecretMeta } fr
  *   tracks dependencies itself.
  * - Secret usedBy included points and store deletion was refused while in use
  *   on virtax 0.1.23 (reported issue #2089 fixed as tested).
- * - Live setEgress, port switch-traffic (port.point) onto a running fork, and
+ * - Live setEgress, port and host switch-traffic onto a running fork, and
  *   machine.fs auto-install of /opt/porta/guest.js were proven on virtax
- *   0.1.23 (27 Dec 2026); host route and EFI fork remain unproven on a real
- *   cluster.
+ *   0.1.23 (27 to 29 Dec 2026).
+ * - EFI machines run nothing of virtax inside, so machine.exec and
+ *   machine.fs refuse them. With the ssh option the checker and fixer run
+ *   over SSH instead, and fresh secret files are written over SSH from
+ *   operator supplied values, because the API never returns secret values.
  */
+
+export interface SshGuestOptions {
+  host: string;
+  port: number;
+  user: string;
+  keyPath: string;
+  /** Public port id carrying SSH to the fork. Excluded from route checks. */
+  routePortId?: string;
+  /** Fresh secret values by name, for writing secret files on EFI forks. */
+  secretValues?: Record<string, string>;
+}
 
 export interface SdkAdapterOptions {
   guestScript?: string;
   bootTimeoutMs?: number;
   autoInstallGuest?: boolean;
+  ssh?: SshGuestOptions;
 }
 
 function toSdkEgress(egress: EgressPolicy): Egress {
@@ -63,6 +79,7 @@ export class SdkAdapter implements VirtaxAdapter {
   private readonly guestScript: string;
   private readonly bootTimeoutMs: number;
   private readonly autoInstallGuest: boolean;
+  private readonly ssh?: SshGuestOptions;
   private readonly installedMachines = new Set<string>();
 
   constructor(
@@ -77,6 +94,7 @@ export class SdkAdapter implements VirtaxAdapter {
       this.guestScript = optionsOrGuestScript.guestScript ?? "/opt/porta/guest.js";
       this.bootTimeoutMs = optionsOrGuestScript.bootTimeoutMs ?? 120_000;
       this.autoInstallGuest = optionsOrGuestScript.autoInstallGuest ?? true;
+      this.ssh = optionsOrGuestScript.ssh;
     }
   }
 
@@ -159,7 +177,7 @@ export class SdkAdapter implements VirtaxAdapter {
     ]);
     return [
       ...ports
-        .filter((p) => p.to?.machine === machineId)
+        .filter((p) => p.to?.machine === machineId && p.id !== this.ssh?.routePortId)
         .map((p) => ({ type: "port" as const, id: p.id, machineId, port: p.to!.port })),
       ...hosts
         .filter((h) => h.to?.machine === machineId)
@@ -214,7 +232,23 @@ export class SdkAdapter implements VirtaxAdapter {
   ): Promise<void> {
     const machine = await this.client.machine.get(machineId as MachineId);
     if (machine.kind !== "oci") {
-      throw new Error(`cannot set environment on ${machine.kind} machine ${machineId}`);
+      if (!this.ssh) {
+        throw new Error(`cannot set environment on ${machine.kind} machine ${machineId} without ssh`);
+      }
+      if (env.length > 0) {
+        throw new Error("env secrets on an efi fork need the app restart command to read fresh secret files");
+      }
+      for (const item of files) {
+        const value = this.ssh.secretValues?.[item.name];
+        if (value === undefined) {
+          throw new Error(`no operator supplied value for secret ${item.name} on efi fork`);
+        }
+        await this.sshRun(
+          `sudo mkdir -p $(dirname ${item.path}) && sudo tee ${item.path} >/dev/null && sudo chmod 400 ${item.path}`,
+          value,
+        );
+      }
+      return;
     }
     const mergedEnv: Record<string, string | SecretRef> = {};
     for (const [key, value] of Object.entries(machine.env)) {
@@ -230,6 +264,56 @@ export class SdkAdapter implements VirtaxAdapter {
         secret: { store: item.storeId as StoreId, name: item.name },
       })),
     });
+  }
+
+  private sshArgs(command: string): string[] {
+    const ssh = this.ssh!;
+    return [
+      "-i", ssh.keyPath,
+      "-p", String(ssh.port),
+      "-o", "StrictHostKeyChecking=no",
+      "-o", "UserKnownHostsFile=/dev/null",
+      "-o", "ConnectTimeout=10",
+      `${ssh.user}@${ssh.host}`,
+      command,
+    ];
+  }
+
+  private sshRun(command: string, input = ""): Promise<{ stdout: string; stderr: string; code: number }> {
+    return new Promise((resolve, reject) => {
+      const child = spawn("ssh", this.sshArgs(command), { stdio: ["pipe", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", (error) => { clearTimeout(timer); reject(error); });
+      child.on("close", (code) => { clearTimeout(timer); resolve({ stdout, stderr, code: code ?? 1 }); });
+      child.stdin.end(input);
+    });
+  }
+
+  private async ensureGuestInstalledSsh(): Promise<void> {
+    if (!this.autoInstallGuest) return;
+    const dir = dirname(this.guestScript);
+    const present = await this.sshRun(`test -f ${this.guestScript} && echo present`);
+    if (present.stdout.includes("present")) return;
+    const localDir = dirname(fileURLToPath(import.meta.url));
+    const files: [string, string][] = [
+      ["package.json", '{"type":"module"}\n'],
+      ...(["guest.js", "checker.js", "hmac.js"] as const).map(
+        (file) => [file, readFileSync(join(localDir, file), "utf8")] as [string, string],
+      ),
+    ];
+    for (const [file, content] of files) {
+      const ran = await this.sshRun(
+        `sudo mkdir -p ${dir} && sudo tee ${join(dir, file)} >/dev/null`,
+        content,
+      );
+      if (ran.code !== 0) {
+        throw new Error(`ssh guest install failed for ${file}: ${ran.stderr.trim().slice(-160)}`);
+      }
+    }
   }
 
   private async ensureGuestInstalled(machineId: string): Promise<void> {
@@ -267,6 +351,19 @@ export class SdkAdapter implements VirtaxAdapter {
   }
 
   private async execGuest<T>(machineId: string, mode: "check" | "fix", input: unknown): Promise<T> {
+    const machine = await this.client.machine.get(machineId as MachineId);
+    if (machine.kind !== "oci") {
+      if (!this.ssh) {
+        throw new Error(`nothing of virtax runs inside an ${machine.kind} machine, ssh option required`);
+      }
+      await this.ensureGuestInstalledSsh();
+      const ran = await this.sshRun(`sudo node ${this.guestScript} ${mode}`, JSON.stringify(input));
+      if (ran.code !== 0) {
+        const detail = this.sanitizeStderr(new TextEncoder().encode(ran.stderr));
+        throw new Error(detail ? `guest ${mode} exited ${ran.code}: ${detail}` : `guest ${mode} exited ${ran.code}`);
+      }
+      return JSON.parse(ran.stdout) as T;
+    }
     await this.ensureGuestInstalled(machineId);
     const ran = await this.client.machine.exec(
       machineId as MachineId,

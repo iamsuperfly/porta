@@ -15,7 +15,7 @@ live process, and only then opens egress and routes traffic.
 | Try this | What happens | Proof |
 |---|---|---|
 | Watch the demo | Refused, fixed, rechecked, released | https://youtu.be/HJCUQktskv4 |
-| Run the test suite | Attack cases, no cluster needed | 33 tests pass |
+| Run the test suite | Attack cases, no cluster needed | 34 tests pass |
 | Run the demo | Refuses first, then releases | Verdict table and JSON |
 
 ## Contents
@@ -71,7 +71,7 @@ npm run demo
 ```
 
 - `npm test` runs the attack-case suite on the fake control plane.
-  Expected: 33 tests pass, 0 fail.
+  Expected: 34 tests pass, 0 fail.
 - `npm run demo` forks a quarantined machine, refuses it with named
   reasons, fixes it, rechecks the live process, releases it, and prints the
   verdict table plus verdict JSON. Expected: first verdict REFUSED, then
@@ -177,7 +177,10 @@ adapter in `src/sdk-adapter.ts` maps Porta operations to real SDK calls:
 - `machine.fs.exists`, `machine.fs.mkdir`, and `machine.fs.write` to install
   `/opt/porta/{package.json,guest.js,checker.js,hmac.js}` automatically on
   OCI forks when missing
-- `machine.exec` with input on stdin for the inside checker and fixer
+- `machine.exec` with input on stdin for the inside checker and fixer on
+  OCI forks. EFI forks run nothing of virtax inside, so the adapter takes
+  an `ssh` option and runs the same checker and fixer over SSH, writing
+  fresh secret files from operator supplied values.
 
 Gaps found in the SDK, plainly:
 
@@ -187,13 +190,13 @@ Gaps found in the SDK, plainly:
   tracks dependencies itself.
 - Secret `usedBy` included the point on 0.1.23 and store deletion was
   refused while in use. Reported issue #2089 is fixed as tested.
-- Guest install, live egress mutability, and switch-traffic onto a running
-  fork were proven on a real cluster, 27 Dec 2026.
+- Guest install, live egress mutability, and port and host switch-traffic
+  onto a running fork were proven on a real cluster, 27 to 29 Dec 2026.
 
 ## Real cluster proof
 
-Proven on virtax 0.1.23 on a boxd Frankfurt machine, 27 Dec 2026, native
-install, no nested QEMU:
+Proven on virtax 0.1.23 on a boxd Frankfurt machine, 27 to 29 Dec 2026,
+native install, no nested QEMU:
 
 - Porta gate run RELEASED, 14 checks pass. Adopt raw fork REFUSED, 5 named
   reasons: egress open, machine-id collision, SSH host key collision, app
@@ -205,6 +208,19 @@ install, no nested QEMU:
   reproduced. Secret store deletion refused while a point used it.
   Reported issue #2089 fixed as tested.
 - External curl through the routed port reached the released fork.
+- Host route, 29 Dec 2026: host gate.porta.test in a cluster zone routed
+  to the parent, curl gate-app 200. Raw fork adopt REFUSED, 8 pass 5 fail,
+  egress locked none, host stayed on the parent, curl gate-app 200. Fix and
+  release RELEASED, 14 pass 0 fail, host switched to the fork, curl
+  gate-app 200. Invalid host id release failed and rolled back, egress
+  verified none, no route on the fork.
+- EFI fork, 29 Dec 2026: Debian cloud image booted through UEFI, point
+  captured, secret rotated. Raw fork copied machine-id, SSH host key, and
+  app id, carried the stale secret file, egress open, fetch 200. Porta
+  adopt over SSH REFUSED, 6 pass 5 fail, egress locked none, outbound
+  fetch failed. Fix over SSH renewed identity, wrote the fresh secret
+  file, restarted the app. RELEASED, 12 pass 0 fail, egress all, traffic
+  routed, external curl gate-app 200.
 - Dead checker fails closed: guest script missing, verdict REFUSED with
   CHECKER_NO_ATTESTATION, egress stayed none, no route added.
 - Release rollback: route failed after egress opened, verdict
@@ -212,8 +228,8 @@ install, no nested QEMU:
 - Proof runner: `scripts/proof-real-cluster.ts` (run with
   `npm run build && node dist/scripts/proof-real-cluster.js`, guarded behind
   `PORTA_REAL_CLUSTER=1`). It covers the adopt and refuse/fix/release paths;
-  the dead-checker and release-rollback proofs were run separately on the
-  cluster.
+  the dead-checker, release-rollback, host-route, and EFI proofs were run
+  separately on the cluster.
 
 ## Honest limits
 
@@ -221,8 +237,12 @@ install, no nested QEMU:
   enough. Porta is the refusal gate tied to virtax points, secret
   references, egress, and traffic routing before a fork receives traffic.
 - The fake control plane proves gate logic. Real cluster proof covers the
-  cases listed above on virtax 0.1.23. Host route and EFI fork stay
-  unproven on a real cluster.
+  cases listed above on virtax 0.1.23, host route and EFI fork included.
+- EFI forks need SSH access and Node inside for the checker, and fresh
+  secret files come from operator supplied values over SSH, because the
+  virtax API never returns secret values and nothing of virtax runs inside
+  an EFI machine. The host proof used a cluster zone name that was not
+  delegated in public DNS, reached through the ingress address directly.
 - Renewing files is not enough while the copied process holds parent
   identity and old secrets in memory. Porta requires a restart after fixing
   and proves it from the live process start time, or refuses.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -575,4 +575,303 @@ test("ssh checker route is excluded from public route checks", async () => {
   });
   const routes = await adapter.listRoutes("mch_efi");
   assert.deepEqual(routes.map((r) => r.id), ["prt_app"]);
+});
+
+async function withStubSsh(
+  scriptBody: string,
+  fn: (ctx: { readCalls: () => { args: string[]; stdinLen: number }[] }) => Promise<void>,
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "porta-ssh-test-"));
+  const logFile = join(dir, "calls.jsonl");
+  const sshBin = join(dir, "ssh");
+  const stub = `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const cmd = args[args.length - 1] ?? "";
+const logFile = ${JSON.stringify(logFile)};
+const record = (stdinLen) => appendFileSync(logFile, JSON.stringify({ args, stdinLen }) + "\\n");
+${scriptBody}
+`;
+  writeFileSync(sshBin, stub);
+  chmodSync(sshBin, 0o755);
+  const prevPath = process.env.PATH ?? "";
+  process.env.PATH = `${dir}:${prevPath}`;
+  try {
+    await fn({
+      readCalls: () => {
+        if (!existsSync(logFile)) return [];
+        return readFileSync(logFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { args: string[]; stdinLen: number });
+      },
+    });
+  } finally {
+    process.env.PATH = prevPath;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("regression: shellQuote escapes spaces, single quotes, command substitution, and semicolons", async () => {
+  const { shellQuote } = await import("../src/sdk-adapter.js");
+  const samples = [
+    "/run/secrets/my token",
+    "/tmp/it's-a-key",
+    "$(echo injected)",
+    "`echo injected`",
+    "a;echo injected",
+  ];
+  for (const sample of samples) {
+    const quoted = shellQuote(sample);
+    const out = execFileSync("/bin/sh", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" });
+    assert.equal(out, sample);
+  }
+});
+
+test("regression: listRoutes keeps routePortId visible on non-SSH ports and honors guestPort", async () => {
+  const { SdkAdapter } = await import("../src/sdk-adapter.js");
+  const client = {
+    port: {
+      list: async () => [
+        { id: "prt_ssh", to: { machine: "mch_efi", port: 8080 } },
+        { id: "prt_ssh_alt", to: { machine: "mch_efi", port: 2222 } },
+      ],
+    },
+    host: { list: async () => [] },
+  };
+  const misconfigured = new SdkAdapter(client as never, {
+    ssh: { host: "127.0.0.1", port: 2222, user: "debian", keyPath: "/tmp/key", routePortId: "prt_ssh" },
+  });
+  const kept = await misconfigured.listRoutes("mch_efi");
+  assert.deepEqual(kept.map((r) => r.id), ["prt_ssh", "prt_ssh_alt"]);
+
+  const customPort = new SdkAdapter(client as never, {
+    ssh: {
+      host: "127.0.0.1",
+      port: 2222,
+      user: "debian",
+      keyPath: "/tmp/key",
+      routePortId: "prt_ssh_alt",
+      guestPort: 2222,
+    },
+  });
+  const filtered = await customPort.listRoutes("mch_efi");
+  assert.deepEqual(filtered.map((r) => r.id), ["prt_ssh"]);
+});
+
+test("regression: EFI applySecrets uses hardened ssh flags, atomic umask 077 write, and never leaks secret values on failure", async () => {
+  const { SdkAdapter, shellQuote } = await import("../src/sdk-adapter.js");
+  const sentinel = "FAKE_TEST_SECRET_VALUE_987654";
+  const secretPath = "/run/secrets/it's $(not-cmd)";
+  const client = {
+    machine: {
+      get: async () => ({ id: "mch_efi", kind: "efi" }),
+    },
+  };
+
+  await withStubSsh(
+    `
+let bytes = 0;
+process.stdin.on("data", (chunk) => { bytes += chunk.length; });
+process.stdin.on("end", () => {
+  record(bytes);
+  if (process.env.STUB_FAIL === "1") {
+    process.stderr.write("line1\\npermission denied on secret dir\\n");
+    process.exit(1);
+  }
+  process.exit(0);
+});
+`,
+    async ({ readCalls }) => {
+      const adapter = new SdkAdapter(client as never, {
+        ssh: {
+          host: "127.0.0.1",
+          port: 2222,
+          user: "debian",
+          keyPath: "/tmp/key",
+          secretValues: { TOKEN: sentinel },
+        },
+      });
+      delete process.env.STUB_FAIL;
+      await adapter.applySecrets("mch_efi", [], [{ path: secretPath, storeId: "sto_main", name: "TOKEN" }]);
+      const calls = readCalls();
+      assert.equal(calls.length, 1);
+      const args = calls[0]!.args;
+      const cmd = args[args.length - 1]!;
+      assert.ok(args.includes("BatchMode=yes"));
+      assert.ok(args.includes("IdentitiesOnly=yes"));
+      const sepIdx = args.indexOf("--");
+      assert.ok(sepIdx > 0);
+      assert.equal(args[sepIdx + 1], "debian@127.0.0.1");
+      assert.ok(cmd.includes("umask 077"));
+      assert.ok(cmd.includes("mktemp"));
+      assert.ok(cmd.includes("chmod 400"));
+      assert.ok(cmd.includes("mv -f"));
+      assert.ok(cmd.includes(shellQuote(secretPath)));
+      assert.ok(!args.join(" ").includes(sentinel));
+      assert.equal(calls[0]!.stdinLen, sentinel.length);
+
+      process.env.STUB_FAIL = "1";
+      try {
+        await assert.rejects(
+          () => adapter.applySecrets("mch_efi", [], [{ path: secretPath, storeId: "sto_main", name: "TOKEN" }]),
+          (error: Error) => {
+            assert.ok(error.message.includes("efi secret write failed for TOKEN (exit 1)"));
+            assert.ok(error.message.includes("permission denied on secret dir"));
+            assert.ok(!error.message.includes(sentinel));
+            return true;
+          },
+        );
+      } finally {
+        delete process.env.STUB_FAIL;
+      }
+
+      const badUserAdapter = new SdkAdapter(client as never, {
+        ssh: { host: "127.0.0.1", port: 2222, user: "-oProxyCommand=bad", keyPath: "/tmp/key", secretValues: { TOKEN: sentinel } },
+      });
+      await assert.rejects(
+        () => badUserAdapter.applySecrets("mch_efi", [], [{ path: "/run/secrets/token", storeId: "sto_main", name: "TOKEN" }]),
+        /must not start with '-'/,
+      );
+    },
+  );
+});
+
+test("regression: EFI execChecker fails fast on ssh exit 255 without EPIPE crash", async () => {
+  const { SdkAdapter } = await import("../src/sdk-adapter.js");
+  const client = {
+    machine: {
+      get: async () => ({ id: "mch_efi", kind: "efi" }),
+    },
+  };
+  const largeInput = {
+    runNonce: freshNonce(),
+    machineIdPath: "/etc/machine-id",
+    sshHostKeyPaths: [],
+    generationIdPath: "/run/porta/generation-id",
+    processMatch: "x".repeat(1_500_000),
+    secrets: [],
+    revokedPaths: [],
+  };
+
+  await withStubSsh(
+    `
+record(0);
+if (process.env.STUB_PROBE_OK === "1" && cmd.includes("echo present")) {
+  process.stdout.write("present\\n");
+  process.exit(0);
+}
+process.stderr.write("ssh: connect failed\\n");
+process.exit(255);
+`,
+    async ({ readCalls }) => {
+      delete process.env.STUB_PROBE_OK;
+      const failProbeAdapter = new SdkAdapter(client as never, {
+        ssh: { host: "127.0.0.1", port: 2222, user: "debian", keyPath: "/tmp/key" },
+      });
+      await assert.rejects(
+        () => failProbeAdapter.execChecker("mch_efi", largeInput),
+        /ssh guest check failed \(exit 255\): ssh: connect failed/,
+      );
+      assert.equal(readCalls().length, 1);
+
+      process.env.STUB_PROBE_OK = "1";
+      try {
+        const failExecAdapter = new SdkAdapter(client as never, {
+          ssh: { host: "127.0.0.1", port: 2222, user: "debian", keyPath: "/tmp/key" },
+        });
+        await assert.rejects(
+          () => failExecAdapter.execChecker("mch_efi", largeInput),
+          /guest check exited 255: ssh: connect failed/,
+        );
+      } finally {
+        delete process.env.STUB_PROBE_OK;
+      }
+    },
+  );
+});
+
+test("regression: EFI execChecker enforces timeoutMs with a clear timeout error", async () => {
+  const { SdkAdapter } = await import("../src/sdk-adapter.js");
+  const client = {
+    machine: {
+      get: async () => ({ id: "mch_efi", kind: "efi" }),
+    },
+  };
+  await withStubSsh(
+    `
+record(0);
+setTimeout(() => process.exit(0), 5000);
+`,
+    async () => {
+      const adapter = new SdkAdapter(client as never, {
+        ssh: { host: "127.0.0.1", port: 2222, user: "debian", keyPath: "/tmp/key", timeoutMs: 150 },
+      });
+      await assert.rejects(
+        () =>
+          adapter.execChecker("mch_efi", {
+            runNonce: freshNonce(),
+            machineIdPath: "/etc/machine-id",
+            sshHostKeyPaths: [],
+            generationIdPath: "/run/porta/generation-id",
+            secrets: [],
+            revokedPaths: [],
+          }),
+        /ssh command timed out after 150ms/,
+      );
+    },
+  );
+});
+
+test("regression: EFI ensureGuestInstalledSsh writes guest.js last and caches machineId", async () => {
+  const { SdkAdapter } = await import("../src/sdk-adapter.js");
+  const client = {
+    machine: {
+      get: async () => ({ id: "mch_efi_1", kind: "efi" }),
+    },
+  };
+  await withStubSsh(
+    `
+let bytes = 0;
+process.stdin.on("data", (chunk) => { bytes += chunk.length; });
+process.stdin.on("end", () => {
+  record(bytes);
+  if (cmd.includes("echo present")) {
+    process.stdout.write("missing\\n");
+  } else if (cmd.includes("sudo node ")) {
+    process.stdout.write("{}\\n");
+  }
+  process.exit(0);
+});
+`,
+    async ({ readCalls }) => {
+      const adapter = new SdkAdapter(client as never, {
+        ssh: { host: "127.0.0.1", port: 2222, user: "debian", keyPath: "/tmp/key" },
+      });
+      const input = {
+        runNonce: freshNonce(),
+        machineIdPath: "/etc/machine-id",
+        sshHostKeyPaths: [],
+        generationIdPath: "/run/porta/generation-id",
+        secrets: [],
+        revokedPaths: [],
+      };
+      await adapter.execChecker("mch_efi_1", input);
+      const firstCalls = readCalls();
+      assert.equal(firstCalls.length, 6);
+      assert.ok(firstCalls[0]!.args.at(-1)!.includes("echo present"));
+      const installCmds = firstCalls.slice(1, 5).map((c) => c.args.at(-1)!);
+      assert.ok(installCmds[0]!.includes("package.json"));
+      assert.ok(installCmds[1]!.includes("hmac.js"));
+      assert.ok(installCmds[2]!.includes("checker.js"));
+      assert.ok(installCmds[3]!.includes("guest.js"));
+      assert.ok(firstCalls[5]!.args.at(-1)!.includes("sudo node '/opt/porta/guest.js' check"));
+
+      await adapter.execChecker("mch_efi_1", input);
+      const allCalls = readCalls();
+      assert.equal(allCalls.length, 7);
+      assert.ok(allCalls[6]!.args.at(-1)!.includes("sudo node '/opt/porta/guest.js' check"));
+    },
+  );
 });

@@ -15,7 +15,7 @@ live process, and only then opens egress and routes traffic.
 | Try this | What happens | Proof |
 |---|---|---|
 | Watch the demo | Refused, fixed, rechecked, released | https://youtu.be/HJCUQktskv4 |
-| Run the test suite | Attack cases, no cluster needed | 34 tests pass |
+| Run the test suite | Attack cases, no cluster needed | 40 tests pass |
 | Run the demo | Refuses first, then releases | Verdict table and JSON |
 
 ## Contents
@@ -70,7 +70,7 @@ npm run demo
 ```
 
 - `npm test` runs the attack-case suite locally.
-  Expected: 34 tests pass, 0 fail.
+  Expected: 40 tests pass, 0 fail.
 - `npm run demo` forks a quarantined machine, refuses it with named
   reasons, fixes it, rechecks the live process, releases it, and prints the
   verdict table plus verdict JSON. Expected: first verdict REFUSED, then
@@ -110,12 +110,17 @@ States: `QUARANTINED`, `CHECKING`, `REFUSED`, `FIXING`, `RECHECKING`,
    rollback itself fails, Porta reports `RELEASE_FAILED_ROLLBACK_FAILED`
    honestly with `rolledBack: false` so an operator knows to inspect egress.
 
-Secret proof is a two-step HMAC. The operator gives the controller a policy
-salt and an expected digest, never the raw secret. The checker receives the
-salt and a fresh run nonce over stdin, never the expected digest, and returns
-a proof. The controller verifies in constant time. Verdicts record only
-`digestMatch` and the version label. A replayed guest output fails on a new
-nonce, and a dead or stalled checker fails closed: no attestation, no route.
+Secret proof is a two-step HMAC. For verification, the operator gives the
+controller a policy salt and an expected digest, never the raw secret. On
+OCI forks, virtax injects fresh secrets directly from the secret store so
+Porta never holds raw values. On EFI forks, where virtax runs nothing inside
+the guest, the SSH adapter accepts operator-supplied values in memory only to
+write fresh secret files; raw values never enter Policy, verdicts, or logs.
+The checker receives the salt and a fresh run nonce over stdin, never the
+expected digest, and returns a proof. The controller verifies in constant
+time. Verdicts record only `digestMatch` and the version label. A replayed
+guest output fails on a new nonce, and a dead or stalled checker fails
+closed: no attestation, no route.
 
 Adopt-and-inspect gates an existing raw fork, for example one created with
 virtax defaults where egress reset open. It records `EGRESS_NOT_NONE`, locks

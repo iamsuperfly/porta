@@ -45,6 +45,11 @@ import type { EgressPolicy, MachineView, RouteTarget, RouteView, SecretMeta } fr
  *   operator supplied values, because the API never returns secret values.
  */
 
+/** POSIX single-quote escaping for remote shell arguments. */
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 export interface SshGuestOptions {
   host: string;
   port: number;
@@ -52,6 +57,10 @@ export interface SshGuestOptions {
   keyPath: string;
   /** Public port id carrying SSH to the fork. Excluded from route checks. */
   routePortId?: string;
+  /** Guest SSH port expected on routePortId. Defaults to 22. */
+  guestPort?: number;
+  /** Per-command SSH timeout in milliseconds. Defaults to 60000. */
+  timeoutMs?: number;
   /** Fresh secret values by name, for writing secret files on EFI forks. */
   secretValues?: Record<string, string>;
 }
@@ -175,9 +184,14 @@ export class SdkAdapter implements VirtaxAdapter {
       this.client.port.list({ machine: machineId as MachineId }),
       this.client.host.list({ machine: machineId as MachineId }),
     ]);
+    const sshGuestPort = this.ssh?.guestPort ?? 22;
     return [
       ...ports
-        .filter((p) => p.to?.machine === machineId && p.id !== this.ssh?.routePortId)
+        .filter(
+          (p) =>
+            p.to?.machine === machineId &&
+            !(this.ssh?.routePortId && p.id === this.ssh.routePortId && p.to?.port === sshGuestPort),
+        )
         .map((p) => ({ type: "port" as const, id: p.id, machineId, port: p.to!.port })),
       ...hosts
         .filter((h) => h.to?.machine === machineId)
@@ -238,15 +252,25 @@ export class SdkAdapter implements VirtaxAdapter {
       if (env.length > 0) {
         throw new Error("env secrets on an efi fork need the app restart command to read fresh secret files");
       }
+      const writeScript =
+        'umask 077 && dir=$(dirname -- "$1") && case "$dir" in /*) ;; *) dir="./$dir" ;; esac && mkdir -p -- "$dir" && tmp=$(mktemp "$dir/.porta-secret.XXXXXX") && { cat > "$tmp" && chmod 400 -- "$tmp" && mv -f -- "$tmp" "$1" || { rm -f -- "$tmp"; exit 1; }; }';
       for (const item of files) {
         const value = this.ssh.secretValues?.[item.name];
         if (value === undefined) {
           throw new Error(`no operator supplied value for secret ${item.name} on efi fork`);
         }
-        await this.sshRun(
-          `sudo mkdir -p $(dirname ${item.path}) && sudo tee ${item.path} >/dev/null && sudo chmod 400 ${item.path}`,
+        const ran = await this.sshRun(
+          `sudo sh -c ${shellQuote(writeScript)} _ ${shellQuote(item.path)}`,
           value,
         );
+        if (ran.code !== 0) {
+          const detail = this.sanitizeStderr(new TextEncoder().encode(ran.stderr));
+          throw new Error(
+            detail
+              ? `efi secret write failed for ${item.name} (exit ${ran.code}): ${detail}`
+              : `efi secret write failed for ${item.name} (exit ${ran.code})`,
+          );
+        }
       }
       return;
     }
@@ -268,52 +292,107 @@ export class SdkAdapter implements VirtaxAdapter {
 
   private sshArgs(command: string): string[] {
     const ssh = this.ssh!;
+    if (ssh.user.startsWith("-") || ssh.host.startsWith("-")) {
+      throw new Error("ssh user and host must not start with '-'");
+    }
     return [
       "-i", ssh.keyPath,
       "-p", String(ssh.port),
+      // fixGuest rotates the fork SSH host keys right before recheck reconnects.
       "-o", "StrictHostKeyChecking=no",
       "-o", "UserKnownHostsFile=/dev/null",
+      "-o", "BatchMode=yes",
+      "-o", "IdentitiesOnly=yes",
       "-o", "ConnectTimeout=10",
+      "--",
       `${ssh.user}@${ssh.host}`,
       command,
     ];
   }
 
   private sshRun(command: string, input = ""): Promise<{ stdout: string; stderr: string; code: number }> {
+    const timeoutMs = this.ssh?.timeoutMs ?? 60_000;
     return new Promise((resolve, reject) => {
-      const child = spawn("ssh", this.sshArgs(command), { stdio: ["pipe", "pipe", "pipe"] });
+      let args: string[];
+      try {
+        args = this.sshArgs(command);
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      const child = spawn("ssh", args, { stdio: ["pipe", "pipe", "pipe"] });
       let stdout = "";
       let stderr = "";
-      const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+      let timedOut = false;
+      let settled = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGKILL");
+      }, timeoutMs);
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
       child.stdout.on("data", (d) => (stdout += d));
       child.stderr.on("data", (d) => (stderr += d));
-      child.on("error", (error) => { clearTimeout(timer); reject(error); });
-      child.on("close", (code) => { clearTimeout(timer); resolve({ stdout, stderr, code: code ?? 1 }); });
+      // Early ssh exit closes stdin before input finishes; prevent unhandled EPIPE crashes.
+      child.stdin.on("error", () => {});
+      child.on("error", (error) => finish(() => reject(error)));
+      child.on("close", (code) =>
+        finish(() => {
+          if (timedOut) {
+            reject(new Error(`ssh command timed out after ${timeoutMs}ms`));
+          } else {
+            resolve({ stdout, stderr, code: code ?? 1 });
+          }
+        }),
+      );
       child.stdin.end(input);
     });
   }
 
-  private async ensureGuestInstalledSsh(): Promise<void> {
-    if (!this.autoInstallGuest) return;
+  private async ensureGuestInstalledSsh(machineId: string): Promise<void> {
+    if (!this.autoInstallGuest || this.installedMachines.has(machineId)) return;
     const dir = dirname(this.guestScript);
-    const present = await this.sshRun(`test -f ${this.guestScript} && echo present`);
-    if (present.stdout.includes("present")) return;
-    const localDir = dirname(fileURLToPath(import.meta.url));
-    const files: [string, string][] = [
-      ["package.json", '{"type":"module"}\n'],
-      ...(["guest.js", "checker.js", "hmac.js"] as const).map(
-        (file) => [file, readFileSync(join(localDir, file), "utf8")] as [string, string],
-      ),
-    ];
-    for (const [file, content] of files) {
-      const ran = await this.sshRun(
-        `sudo mkdir -p ${dir} && sudo tee ${join(dir, file)} >/dev/null`,
-        content,
+    const probe = await this.sshRun(
+      `sudo sh -c ${shellQuote('if [ -f "$1" ]; then echo present; else echo missing; fi')} _ ${shellQuote(this.guestScript)}`,
+    );
+    if (probe.code !== 0) {
+      const detail = this.sanitizeStderr(new TextEncoder().encode(probe.stderr));
+      throw new Error(
+        detail
+          ? `ssh guest check failed (exit ${probe.code}): ${detail}`
+          : `ssh guest check failed (exit ${probe.code})`,
       );
-      if (ran.code !== 0) {
-        throw new Error(`ssh guest install failed for ${file}: ${ran.stderr.trim().slice(-160)}`);
+    }
+    if (!probe.stdout.includes("present")) {
+      const localDir = dirname(fileURLToPath(import.meta.url));
+      // Write guest.js last so an interrupted install never leaves a false marker.
+      const files: [string, string][] = [
+        ["package.json", '{"type":"module"}\n'],
+        ...(["hmac.js", "checker.js", "guest.js"] as const).map(
+          (file) => [file, readFileSync(join(localDir, file), "utf8")] as [string, string],
+        ),
+      ];
+      const installScript = 'mkdir -p -- "$1" && cat > "$2" && chmod 644 -- "$2"';
+      for (const [file, content] of files) {
+        const ran = await this.sshRun(
+          `sudo sh -c ${shellQuote(installScript)} _ ${shellQuote(dir)} ${shellQuote(join(dir, file))}`,
+          content,
+        );
+        if (ran.code !== 0) {
+          const detail = this.sanitizeStderr(new TextEncoder().encode(ran.stderr));
+          throw new Error(
+            detail
+              ? `ssh guest install failed for ${file} (exit ${ran.code}): ${detail}`
+              : `ssh guest install failed for ${file} (exit ${ran.code})`,
+          );
+        }
       }
     }
+    this.installedMachines.add(machineId);
   }
 
   private async ensureGuestInstalled(machineId: string): Promise<void> {
@@ -331,7 +410,8 @@ export class SdkAdapter implements VirtaxAdapter {
       await this.client.machine.fs.write(id, join(dir, "package.json"), '{"type":"module"}\n', {
         mode: 0o644,
       });
-      for (const file of ["guest.js", "checker.js", "hmac.js"]) {
+      // Write guest.js last so an interrupted install never leaves a false marker.
+      for (const file of ["hmac.js", "checker.js", "guest.js"]) {
         const content = readFileSync(join(localDir, file));
         await this.client.machine.fs.write(id, join(dir, file), content, { mode: 0o644 });
       }
@@ -356,8 +436,8 @@ export class SdkAdapter implements VirtaxAdapter {
       if (!this.ssh) {
         throw new Error(`nothing of virtax runs inside an ${machine.kind} machine, ssh option required`);
       }
-      await this.ensureGuestInstalledSsh();
-      const ran = await this.sshRun(`sudo node ${this.guestScript} ${mode}`, JSON.stringify(input));
+      await this.ensureGuestInstalledSsh(machineId);
+      const ran = await this.sshRun(`sudo node ${shellQuote(this.guestScript)} ${mode}`, JSON.stringify(input));
       if (ran.code !== 0) {
         const detail = this.sanitizeStderr(new TextEncoder().encode(ran.stderr));
         throw new Error(detail ? `guest ${mode} exited ${ran.code}: ${detail}` : `guest ${mode} exited ${ran.code}`);

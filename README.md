@@ -214,6 +214,13 @@ native install, no nested QEMU:
   release RELEASED, 14 pass 0 fail, host switched to the fork, curl
   gate-app 200. Invalid host id release failed and rolled back, egress
   verified none, no route on the fork.
+- Host public DNS name, 30 Dec 2026: host
+  gate.109.94.96.223.sslip.io, a public DNS name resolving to the boxd
+  proxy address, reached the ingress through a raw TCP forward to port
+  443. Curl gate-app 200 on the parent, raw fork adopt REFUSED, 8 pass
+  5 fail, host stayed on the parent, curl gate-app 200. Fix and release
+  RELEASED, 14 pass 0 fail, host switched to the fork, curl gate-app
+  200. Invalid host id release rolled back, egress none.
 - EFI fork, 29 Dec 2026: Debian cloud image booted through UEFI, point
   captured, secret rotated. Raw fork copied machine-id, SSH host key, and
   app id, carried the stale secret file, egress open, fetch 200. Porta
@@ -241,8 +248,13 @@ native install, no nested QEMU:
 - EFI forks need SSH access and Node inside for the checker, and fresh
   secret files come from operator supplied values over SSH, because the
   virtax API never returns secret values and nothing of virtax runs inside
-  an EFI machine. The host proof used a cluster zone name that was not
-  delegated in public DNS, reached through the ingress address directly.
+  an EFI machine. The host public DNS proof used an sslip.io name
+  resolving to the boxd proxy address and a raw TCP forward to ingress
+  port 443, because the cluster host range address is private behind
+  boxd NAT. Virtax reported the host resolves and ready as false, since
+  the name does not resolve to the host range address. A delegated zone
+  or a host name on standard port 443 still needs a public address the
+  operator controls.
 - Renewing files is not enough while the copied process holds parent
   identity and old secrets in memory. Porta requires a restart after fixing
   and proves it from the live process start time, or refuses.

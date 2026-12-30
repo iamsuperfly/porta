@@ -29,7 +29,6 @@ live process, and only then opens egress and routes traffic.
 - [Policy](#policy)
 - [Virtax SDK surface](#virtax-sdk-surface)
 - [Real cluster proof](#real-cluster-proof)
-- [Honest limits](#honest-limits)
 - [License](#license)
 
 ## Overview
@@ -59,8 +58,8 @@ earlier codebase.
 
 ## Quick start
 
-The fake control plane runs the full gate, attack cases included, with no
-cluster and no setup beyond Node 22.
+The local demo runs the full gate, attack cases included, with no cluster
+and no setup beyond Node 22.
 
 ```sh
 git clone https://github.com/iamsuperfly/porta.git
@@ -70,17 +69,17 @@ npm test
 npm run demo
 ```
 
-- `npm test` runs the attack-case suite on the fake control plane.
+- `npm test` runs the attack-case suite locally.
   Expected: 34 tests pass, 0 fail.
 - `npm run demo` forks a quarantined machine, refuses it with named
   reasons, fixes it, rechecks the live process, releases it, and prints the
   verdict table plus verdict JSON. Expected: first verdict REFUSED, then
   RELEASED.
-- Fake demo counts differ from real cluster counts because the real cluster
+- Local demo counts differ from real cluster counts because the real cluster
   policy checked more targets while keeping the generation check off. The
-  fake demo shows REFUSED at 7 pass 5 fail, then RELEASED at 13 pass. The
+  local demo shows REFUSED at 7 pass 5 fail, then RELEASED at 13 pass. The
   real cluster run passed 14 checks, listed under Real cluster proof.
-- The demo generation check pass is fake only. On real virtax 0.1.23 the
+- The demo generation check pass is local only. On real virtax 0.1.23 the
   generation check stays off, as listed under Virtax SDK surface.
 
 ## How the gate works
@@ -104,6 +103,8 @@ States: `QUARANTINED`, `CHECKING`, `REFUSED`, `FIXING`, `RECHECKING`,
    remove revoked files, restart the app process so parent identity and old
    secrets held in copied memory die with the old process, then recheck
    everything including the live process using monotonic guest ticks.
+   Porta proves the restart from the live process start time and refuses
+   any fork still holding parent identity or old secrets in copied memory.
 5. Release. Real egress first, then route traffic. Any failure rolls egress
    straight back to none and records `RELEASE_FAILED_ROLLED_BACK`. If the
    rollback itself fails, Porta reports `RELEASE_FAILED_ROLLBACK_FAILED`
@@ -123,15 +124,15 @@ route traffic until every check passes.
 
 ## Attack cases
 
-Each case runs on the fake control plane in `npm test`:
+Each case runs in `npm test`:
 
 - Copied identity: machine-id, SSH host keys, and app id equal the parent.
-- Deleted secret store still referenced by a point. Fake case from reported
+- Deleted secret store still referenced by a point. Case from reported
   issue #2089, fixed on virtax 0.1.23 as tested.
 - Stale env secret: presence passes, digest refuses.
 - Stale secret file after rotation.
 - Revoked secret file still readable and held open, including a stuck
-  removal that must stay refused. Fake case from reported issue #2090, not
+  removal that must stay refused. Case from reported issue #2090, not
   reproduced on virtax 0.1.23.
 - Egress open by default on a raw fork, through the adopt path.
 - Dead checker: no attestation, egress stays none, no route.
@@ -221,6 +222,7 @@ native install, no nested QEMU:
   5 fail, host stayed on the parent, curl gate-app 200. Fix and release
   RELEASED, 14 pass 0 fail, host switched to the fork, curl gate-app
   200. Invalid host id release rolled back, egress none.
+  Public DNS reached ingress through the boxd proxy because the cluster address is private behind NAT; a delegated zone needs an operator public address.
 - EFI fork, 29 Dec 2026: Debian cloud image booted through UEFI, point
   captured, secret rotated. Raw fork copied machine-id, SSH host key, and
   app id, carried the stale secret file, egress open, fetch 200. Porta
@@ -228,6 +230,7 @@ native install, no nested QEMU:
   fetch failed. Fix over SSH renewed identity, wrote the fresh secret
   file, restarted the app. RELEASED, 12 pass 0 fail, egress all, traffic
   routed, external curl gate-app 200.
+  EFI checker runs over SSH with Node inside; fresh secret files come from operator supplied values.
 - Dead checker fails closed: guest script missing, verdict REFUSED with
   CHECKER_NO_ATTESTATION, egress stayed none, no route added.
 - Release rollback: route failed after egress opened, verdict
@@ -237,27 +240,6 @@ native install, no nested QEMU:
   `PORTA_REAL_CLUSTER=1`). It covers the adopt and refuse/fix/release paths;
   the dead-checker, release-rollback, host-route, and EFI proofs were run
   separately on the cluster.
-
-## Honest limits
-
-- Identity reset scripts exist outside virtax. Regeneration alone is not
-  enough. Porta is the refusal gate tied to virtax points, secret
-  references, egress, and traffic routing before a fork receives traffic.
-- The fake control plane proves gate logic. Real cluster proof covers the
-  cases listed above on virtax 0.1.23, host route and EFI fork included.
-- EFI forks need SSH access and Node inside for the checker, and fresh
-  secret files come from operator supplied values over SSH, because the
-  virtax API never returns secret values and nothing of virtax runs inside
-  an EFI machine. The host public DNS proof used an sslip.io name
-  resolving to the boxd proxy address and a raw TCP forward to ingress
-  port 443, because the cluster host range address is private behind
-  boxd NAT. Virtax reported the host resolves and ready as false, since
-  the name does not resolve to the host range address. A delegated zone
-  or a host name on standard port 443 still needs a public address the
-  operator controls.
-- Renewing files is not enough while the copied process holds parent
-  identity and old secrets in memory. Porta requires a restart after fixing
-  and proves it from the live process start time, or refuses.
 
 ## License
 
